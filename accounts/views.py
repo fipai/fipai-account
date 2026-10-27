@@ -73,6 +73,12 @@ def _bind_phone(user, phone: str) -> None:
     profile.save(update_fields=['phone'])
 
 
+def _is_console_email_backend() -> bool:
+    """邮件后端是不是 console（只打日志，不真发）。"""
+    backend = (getattr(settings, 'EMAIL_BACKEND', '') or '').lower()
+    return backend.endswith('console.emailbackend')
+
+
 def _login_challenge_response(user) -> Response:
     _, bearer = LoginChallenge.create_for_user(
         user, lifetime=LOGIN_CHALLENGE_LIFETIME
@@ -1148,7 +1154,7 @@ class SendEmailCodeView(generics.GenericAPIView):
             )
 
         code = generate_code()
-        SMSCode.objects.create(
+        sms_code = SMSCode.objects.create(
             email=email,
             code=code,
             purpose=purpose,
@@ -1166,9 +1172,23 @@ class SendEmailCodeView(generics.GenericAPIView):
             )
         except Exception as e:
             logger.exception("send_mail failed for %s", masked)
+            sms_code.delete()
             return Response(
                 {'error': f'邮件发送失败: {e}'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        # console backend 只把邮件打到进程日志，用户永远收不到。
+        # 这种情况下不能回 ok，否则用户会一直等一封不存在的邮件。
+        if _is_console_email_backend() and not settings.DEBUG:
+            sms_code.delete()
+            logger.error(
+                '[Email code] 邮件通道未配置（EMAIL_BACKEND=console），email=%s purpose=%s',
+                masked, purpose,
+            )
+            return Response(
+                {'error': '邮件通道未配置，请使用密码登录'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
         if settings.DEBUG:
