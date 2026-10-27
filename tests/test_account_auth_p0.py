@@ -5,6 +5,8 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from tests.support import origin_client
+
 from accounts.jwt import FIPAccessToken, FIPRefreshToken, issue_token_pair
 from accounts.models import AuthSession, LoginChallenge, SMSCode, TwoFactorAuth
 from accounts import totp_service
@@ -15,7 +17,7 @@ User = get_user_model()
 
 class RefreshFamilySecurityTests(TestCase):
     def setUp(self):
-        self.client = APIClient()
+        self.client = origin_client()
         self.user = User.objects.create_user(
             username="family-user", password="Passw0rd123"
         )
@@ -208,7 +210,7 @@ class RefreshFamilySecurityTests(TestCase):
         )
 
     def test_public_login_ignores_stale_access_cookie(self):
-        client = APIClient()
+        client = origin_client()
         client.cookies["fip_access_token"] = "stale.invalid.token"
 
         response = client.post(
@@ -223,7 +225,7 @@ class RefreshFamilySecurityTests(TestCase):
 
 class LoginChallengeSecurityTests(TestCase):
     def setUp(self):
-        self.client = APIClient()
+        self.client = origin_client()
         self.user = User.objects.create_user(
             username="13800009999",
             email="challenge@example.com",

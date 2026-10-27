@@ -3,6 +3,8 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
+
+from tests.support import origin_client
 from rest_framework_simplejwt.tokens import AccessToken
 from accounts.jwt import (
     FIPAccessToken,
@@ -18,7 +20,7 @@ from tenants.models import Tenant
 
 class TenantAuthTest(TestCase):
     def setUp(self):
-        self.client = APIClient()
+        self.client = origin_client()
         self.user = get_user_model().objects.create_user(
             username="tenant-user", password="Passw0rd123"
         )

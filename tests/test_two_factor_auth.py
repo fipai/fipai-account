@@ -5,6 +5,8 @@ import pyotp
 from django.test import TestCase
 from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
+
+from tests.support import origin_client
 from rest_framework import status
 from unittest.mock import patch, MagicMock
 from accounts.models import TwoFactorAuth
@@ -78,7 +80,7 @@ class TwoFactorAuthAPITests(TestCase):
     """2FA API 测试"""
 
     def setUp(self):
-        self.client = APIClient()
+        self.client = origin_client()
         self.user = User.objects.create_user(
             username='13800000000',
             password='testpass123'

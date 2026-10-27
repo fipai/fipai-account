@@ -30,8 +30,8 @@ class SMSProductionConfigTest(TestCase):
             mock_get_client.return_value = MagicMock()
             result = sms.send_code('13800000000', 'register', '123456')
 
-            # Mock 模式应该返回成功
-            self.assertEqual(result['code'], 0)
+            # 生产语义下 sandbox 必须报"未配置"，不能假装成功
+            self.assertEqual(result['code'], 2)
             # 不应该调用真实 client
             mock_get_client.assert_not_called()
 
@@ -49,12 +49,28 @@ class SMSProductionConfigTest(TestCase):
 
         with patch('accounts.sms.logger') as mock_logger:
             result = sms.send_code('13800000000', 'register', '123456')
-            self.assertEqual(result['code'], 0)
+            self.assertEqual(result['code'], 2)
             # 应该记录日志
             mock_logger.info.assert_called()
 
+    def test_sandbox_in_debug_still_succeeds(self):
+        """DEBUG 下 sandbox 保持可用，方便本地自测登录流程"""
+        config = {
+            'access_key_id': '',
+            'access_key_secret': '',
+            'sign_name': 'FIPAI',
+            'template_register': '',
+            'template_login': '',
+            'sandbox': True,
+            'debug_mode': True,
+        }
+        sms = AliyunSMS(config)
+        result = sms.send_code('13800000000', 'register', '123456')
+        self.assertEqual(result['code'], 0)
+        self.assertTrue(result.get('mock'))
+
     def test_production_mode_without_credentials(self):
-        """生产模式但无凭证时使用 Mock"""
+        """生产模式但无凭证时不能假装发送成功"""
         config = {
             'access_key_id': '',
             'access_key_secret': '',
@@ -66,8 +82,8 @@ class SMSProductionConfigTest(TestCase):
         sms = AliyunSMS(config)
         result = sms.send_code('13800000000', 'register', '123456')
 
-        # 无凭证时降级为 Mock
-        self.assertEqual(result['code'], 0)
+        # 无凭证时必须报"未配置"
+        self.assertEqual(result['code'], 2)
 
     def test_get_sms_client_from_settings(self):
         """验证 get_sms_client 从 Django settings 读取配置"""

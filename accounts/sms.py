@@ -37,6 +37,7 @@ class AliyunSMS:
         self.template_register = config.get('template_register', '')
         self.template_login = config.get('template_login', '')
         self.sandbox = config.get('sandbox', True)
+        self.debug_mode = config.get('debug_mode', False)
 
     def _get_client(self):
         """获取阿里云 SMS 客户端(Tea SDK)"""
@@ -59,6 +60,11 @@ class AliyunSMS:
         """
         发送短信验证码
         purpose: 'register' | 'login'
+
+        返回码:
+          0 - 已发送
+          1 - 发送失败
+          2 - 沙箱/未配置，短信根本没发出去
         """
         template_code = (
             self.template_register if purpose == 'register'
@@ -70,14 +76,24 @@ class AliyunSMS:
             # 仅记录手机号前3位+后4位，保护隐私
             masked_phone = f"{phone[:3]}****{phone[-4:]}" if len(phone) >= 7 else phone
             logger.info(f"[Mock SMS] phone={masked_phone}, purpose={purpose}")
-            return {'code': 0, 'message': 'success'}
+            # DEBUG 下本地开发需要拿到验证码，否则没法自测登录流程
+            if self.debug_mode:
+                logger.info(f"[Mock SMS] code={code}")
+                return {'code': 0, 'message': 'success', 'mock': True}
+            # 生产环境不能假装成功：用户会一直等一条永远不存在的短信。
+            # code=2 表示"未配置短信通道"，调用方要回 503 而不是 200。
+            logger.error(
+                "[Mock SMS] 短信通道未配置（sandbox 或缺少 access_key/template），"
+                f"code=2, phone={masked_phone}, purpose={purpose}"
+            )
+            return {'code': 2, 'message': 'sms_channel_not_configured'}
 
         try:
             from alibabacloud_dysmsapi20170525 import models as dysmsapi_models
 
             client = self._get_client()
             if not client:
-                return {'code': 0, 'message': 'success'}
+                return {'code': 1, 'message': 'sms_sdk_unavailable'}
 
             req = dysmsapi_models.SendSmsRequest(
                 phone_numbers=phone,
@@ -113,6 +129,7 @@ def get_sms_client() -> AliyunSMS:
             'template_register': getattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_register', ''),
             'template_login': getattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_login', ''),
             'sandbox': getattr(settings, 'ALIYUN_SMS_SANDBOX', True),
+            'debug_mode': bool(getattr(settings, 'DEBUG', False)),
         }
         _sms_client = AliyunSMS(config)
     return _sms_client

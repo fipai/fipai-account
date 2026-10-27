@@ -50,6 +50,29 @@ def _requires_two_factor(user) -> bool:
         return False
 
 
+def _find_user_by_phone(phone: str):
+    """按手机号找活跃账号。
+
+    两种绑定方式都认:
+    1. username 就是手机号 —— 早期"手机号注册"流程建出来的账号;
+    2. AccountProfile.phone —— 账号 username 是别的值(admin 等),单独绑了手机号。
+    """
+    user = User.objects.filter(username=phone, is_active=True).first()
+    if user is not None:
+        return user
+    return User.objects.filter(profile__phone=phone, is_active=True).first()
+
+
+def _bind_phone(user, phone: str) -> None:
+    """把手机号写进账号档案,供短信验证码登录使用。"""
+    from .models import AccountProfile
+    profile, _ = AccountProfile.objects.get_or_create(user=user)
+    if profile.phone and profile.phone != phone:
+        raise ValueError('该账号已绑定其它手机号')
+    profile.phone = phone
+    profile.save(update_fields=['phone'])
+
+
 def _login_challenge_response(user) -> Response:
     _, bearer = LoginChallenge.create_for_user(
         user, lifetime=LOGIN_CHALLENGE_LIFETIME
@@ -172,6 +195,14 @@ class SendCodeView(generics.GenericAPIView):
         phone = serializer.validated_data['phone']
         purpose = serializer.validated_data['purpose']
 
+        # 登录场景先确认这个手机号确实绑着某个活跃账号。
+        # 不校验的话会白花一条短信,用户收到码也登不进去(线上踩过)。
+        if purpose == 'login' and _find_user_by_phone(phone) is None:
+            return Response(
+                {'error': '该手机号未绑定账号，请改用密码登录或先注册'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         # 检查每天发送次数限制
         today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
         today_count = SMSCode.objects.filter(
@@ -202,11 +233,20 @@ class SendCodeView(generics.GenericAPIView):
 
         if result.get('code') == 0:
             return Response({'ok': True})
-        else:
+
+        # 没发出去的验证码必须删掉,否则数据库里留着一条永远没人收到的码,
+        # 5 分钟内是有效的登录凭据(6 位数字,可爆破)。
+        sms_code.delete()
+
+        if result.get('code') == 2:
             return Response(
-                {'error': f'短信发送失败: {result.get("message")}'},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {'error': '短信通道未配置，请使用密码登录'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
+        return Response(
+            {'error': f'短信发送失败: {result.get("message")}'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
 
 
 class RegisterPhoneView(generics.GenericAPIView):
@@ -250,6 +290,12 @@ class RegisterPhoneView(generics.GenericAPIView):
         # 标记验证码已使用
         valid_code.is_used = True
         valid_code.save()
+
+        # 账号档案里也记一份手机号,后续改用其它 username 登录时短信通道仍可用
+        AccountProfile.objects.get_or_create(
+            user=user,
+            defaults={'account_type': 'personal', 'phone': phone},
+        )
 
         # 生成 JWT
         from .jwt import issue_token_pair
@@ -298,7 +344,7 @@ class LoginPhoneView(generics.GenericAPIView):
             # A valid one-time SMS is consumed even if the account is unavailable.
             valid_code.is_used = True
             valid_code.save(update_fields=['is_used'])
-            user = User.objects.filter(username=phone, is_active=True).first()
+            user = _find_user_by_phone(phone)
             if user is None:
                 return Response(
                     {'error': '登录凭据无效'},
@@ -1178,6 +1224,7 @@ class RegisterPersonalView(generics.GenericAPIView):
         AccountProfile.objects.create(
             user=user,
             account_type='personal',
+            phone=phone or None,
             display_name=d['name'],
             tos_accepted_at=timezone.now(),
         )
@@ -1255,6 +1302,7 @@ class RegisterEnterpriseView(generics.GenericAPIView):
         AccountProfile.objects.create(
             user=user,
             account_type='enterprise',
+            phone=phone or None,
             display_name=d['name'],
             tos_accepted_at=timezone.now(),
         )

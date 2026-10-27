@@ -256,6 +256,10 @@ class AccountProfile(models.Model):
     account_type = models.CharField(
         '账户类型', max_length=16, choices=ACCOUNT_TYPE_CHOICES, default='personal',
     )
+    phone = models.CharField(
+        '手机号', max_length=20, null=True, blank=True, unique=True,
+        help_text='短信验证码登录用的手机号；null 表示未绑定',
+    )
     display_name = models.CharField('显示名', max_length=64, blank=True)
     wechat_unionid = models.CharField(
         '微信 unionid', max_length=64, blank=True, db_index=True,

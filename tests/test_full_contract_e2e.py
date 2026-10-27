@@ -7,13 +7,15 @@ Tests all INTERFACES.md defined endpoints in a complete user journey:
 3. Subscribe plan → Activate subscription → Create tenant
 4. Invite member → Accept invitation → Verify member list
 """
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 from accounts.jwt import FIPRefreshToken as RefreshToken
 
-from accounts.models import SMSCode
+from accounts.models import SMSCode, AccountProfile
 from subscriptions.models import Subscription, SubscriptionPlan
 from tenants.models import Tenant
 from teams.models import Invitation, TeamMember
@@ -57,23 +59,55 @@ class SendCodeEndpointTest(ContractE2ETestBase):
 
     def test_send_code_register_request_format(self):
         """验证发送验证码请求格式"""
-        resp = self.client.post("/api/auth/send-code/", {
-            "phone": "13800000001",
-            "purpose": "register"
-        }, format="json")
+        with patch("accounts.views.get_sms_client") as mock_client:
+            mock_client.return_value.send_code.return_value = {"code": 0, "message": "success"}
+            resp = self.client.post("/api/auth/send-code/", {
+                "phone": "13800000001",
+                "purpose": "register"
+            }, format="json")
 
-        # Mock mode returns 200 even without real SMS
         self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.data.get('ok') or resp.data.get('error') is None)
+        self.assertTrue(resp.data.get('ok'))
+
+    def test_send_code_without_configured_channel_returns_503(self):
+        """短信通道未配置时必须明确报错，不能假装已发送"""
+        with patch("accounts.views.get_sms_client") as mock_client:
+            mock_client.return_value.send_code.return_value = {
+                "code": 2, "message": "sms_channel_not_configured",
+            }
+            resp = self.client.post("/api/auth/send-code/", {
+                "phone": "13800000009",
+                "purpose": "register"
+            }, format="json")
+
+        self.assertEqual(resp.status_code, 503)
+        # 没发出去的验证码不能留在库里当凭据
+        self.assertFalse(SMSCode.objects.filter(phone="13800000009").exists())
 
     def test_send_code_login_request_format(self):
         """验证登录验证码请求格式"""
+        phone = "13800000002"
+        self.user_model.objects.create_user(username="someone-else", password="Passw0rd123")
+        AccountProfile.objects.create(user=self.user_model.objects.get(username="someone-else"), phone=phone)
+
+        with patch("accounts.views.get_sms_client") as mock_client:
+            mock_client.return_value.send_code.return_value = {"code": 0, "message": "success"}
+            resp = self.client.post("/api/auth/send-code/", {
+                "phone": phone,
+                "purpose": "login"
+            }, format="json")
+
+        self.assertEqual(resp.status_code, 200)
+
+    def test_send_code_login_for_unbound_phone(self):
+        """未绑定账号的手机号不能发登录验证码（会白花一条短信）"""
         resp = self.client.post("/api/auth/send-code/", {
-            "phone": "13800000002",
+            "phone": "13800000008",
             "purpose": "login"
         }, format="json")
 
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('未绑定账号', resp.data['error'])
 
     def test_send_code_invalid_phone_format(self):
         """验证无效手机号格式"""
