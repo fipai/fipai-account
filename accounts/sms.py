@@ -126,8 +126,8 @@ def get_sms_client() -> AliyunSMS:
             'access_key_id': getattr(settings, 'ALIYUN_SMS_ACCESS_KEY_ID', ''),
             'access_key_secret': getattr(settings, 'ALIYUN_SMS_ACCESS_KEY_SECRET', ''),
             'sign_name': getattr(settings, 'ALIYUN_SMS_SIGN_NAME', 'FIPAI'),
-            'template_register': getattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_register', ''),
-            'template_login': getattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_login', ''),
+            'template_register': getattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_REGISTER', ''),
+            'template_login': getattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_LOGIN', ''),
             'sandbox': getattr(settings, 'ALIYUN_SMS_SANDBOX', True),
             'debug_mode': bool(getattr(settings, 'DEBUG', False)),
         }

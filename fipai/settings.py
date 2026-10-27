@@ -471,8 +471,20 @@ PAYMENT_CONFIG = {
 ALIYUN_SMS_ACCESS_KEY_ID = os.environ.get('ALIYUN_SMS_ACCESS_KEY_ID', '')
 ALIYUN_SMS_ACCESS_KEY_SECRET = os.environ.get('ALIYUN_SMS_ACCESS_KEY_SECRET', '')
 ALIYUN_SMS_SIGN_NAME = os.environ.get('ALIYUN_SMS_SIGN_NAME', 'FIPAI')
-ALIYUN_SMS_TEMPLATE_CODE_register = os.environ.get('ALIYUN_SMS_TEMPLATE_CODE_register', '')
-ALIYUN_SMS_TEMPLATE_CODE_login = os.environ.get('ALIYUN_SMS_TEMPLATE_CODE_login', '')
+# 注意:属性名必须全大写。Django 的 Settings 构造器只拷贝 dir(mod) 里
+# isupper() 为真的属性,'ALIYUN_SMS_TEMPLATE_CODE_login' 带小写后缀会被静默
+# 丢掉 —— settings 里看得到、django.conf.settings 上却永远取不到。
+# 环境变量名沿用原来的小写后缀(运维侧已按此配置),同时兼容全大写写法。
+ALIYUN_SMS_TEMPLATE_CODE_REGISTER = (
+    os.environ.get('ALIYUN_SMS_TEMPLATE_CODE_register')
+    or os.environ.get('ALIYUN_SMS_TEMPLATE_CODE_REGISTER')
+    or ''
+)
+ALIYUN_SMS_TEMPLATE_CODE_LOGIN = (
+    os.environ.get('ALIYUN_SMS_TEMPLATE_CODE_login')
+    or os.environ.get('ALIYUN_SMS_TEMPLATE_CODE_LOGIN')
+    or ''
+)
 ALIYUN_SMS_SANDBOX = _get_bool(os.environ.get('ALIYUN_SMS_SANDBOX', 'true'))
 
 # 基础 URL

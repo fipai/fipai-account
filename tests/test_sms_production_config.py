@@ -123,3 +123,40 @@ class SMSCodeGenerationTest(TestCase):
         # 至少有一些不同的验证码
         unique_codes = set(codes)
         self.assertGreater(len(unique_codes), 90)
+
+
+class SMSSettingsVisibilityTest(TestCase):
+    """模板码必须能在 django.conf.settings 上取到。
+
+    Django 的 Settings 构造器只拷贝 isupper() 为真的属性,属性名里带小写
+    后缀会被静默丢弃 —— 症状是"env 里有值、settings 里读不出来"。
+    """
+
+    def test_template_code_settings_are_visible(self):
+        with self.settings(
+            ALIYUN_SMS_TEMPLATE_CODE_REGISTER='SMS_REGISTER',
+            ALIYUN_SMS_TEMPLATE_CODE_LOGIN='SMS_LOGIN',
+        ):
+            from django.conf import settings
+
+            self.assertEqual(settings.ALIYUN_SMS_TEMPLATE_CODE_REGISTER, 'SMS_REGISTER')
+            self.assertEqual(settings.ALIYUN_SMS_TEMPLATE_CODE_LOGIN, 'SMS_LOGIN')
+
+    def test_lowercase_names_are_not_used_as_settings_attributes(self):
+        """旧的小写属性名不再是 settings 契约的一部分"""
+        from django.conf import settings
+
+        self.assertFalse(hasattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_login'))
+        self.assertFalse(hasattr(settings, 'ALIYUN_SMS_TEMPLATE_CODE_register'))
+
+    def test_client_reads_templates_from_settings(self):
+        import accounts.sms
+
+        with self.settings(
+            ALIYUN_SMS_TEMPLATE_CODE_REGISTER='SMS_REGISTER',
+            ALIYUN_SMS_TEMPLATE_CODE_LOGIN='SMS_LOGIN',
+        ):
+            accounts.sms._sms_client = None
+            client = accounts.sms.get_sms_client()
+            self.assertEqual(client.template_register, 'SMS_REGISTER')
+            self.assertEqual(client.template_login, 'SMS_LOGIN')
