@@ -10,6 +10,7 @@ from rest_framework.exceptions import MethodNotAllowed
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 
+from accounts.authentication import CookieOrHeaderJWTAuthentication
 from tenants.eligibility import eligible_tenant_filters, is_tenant_eligible
 from .models import TeamMember, Invitation
 from .serializers import (
@@ -25,6 +26,8 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
     """团队成员管理。敏感变更只允许通过显式 action。"""
     serializer_class = TeamMemberSerializer
     permission_classes = [IsAuthenticated]
+    # 浏览器端拿不到 HttpOnly cookie 里的 token 内容,只能靠 cookie 本身认证。
+    authentication_classes = [CookieOrHeaderJWTAuthentication]
     role_rank = {'viewer': 0, 'member': 1, 'admin': 2, 'owner': 3}
 
     @staticmethod
@@ -227,6 +230,7 @@ class InvitationViewSet(viewsets.ModelViewSet):
     """邀请管理。邀请状态只能通过 accept/cancel 显式 action 改变。"""
     serializer_class = InvitationSerializer
     permission_classes = [IsAuthenticated]
+    authentication_classes = [CookieOrHeaderJWTAuthentication]
 
     def update(self, request, *args, **kwargs):
         raise MethodNotAllowed(request.method)
