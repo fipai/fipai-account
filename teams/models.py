@@ -90,6 +90,7 @@ class Invitation(models.Model):
         ('pending', '待接受'),
         ('accepted', '已接受'),
         ('rejected', '已拒绝'),
+        ('cancelled', '已取消'),
         ('expired', '已过期'),
     ]
 

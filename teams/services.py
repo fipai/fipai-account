@@ -12,6 +12,8 @@ import logging
 from django.conf import settings
 from django.core.mail import send_mail
 
+from accounts.mail import is_console_email_backend
+
 logger = logging.getLogger(__name__)
 
 
@@ -73,8 +75,21 @@ def _send_email_invitation(invitation, tenant_name, inviter_name, role_label, in
             recipient_list=[email],
             fail_silently=False,
         )
-        logger.info('[Email invite] sent to %s', masked)
-        return {'channel': 'email', 'ok': True}
     except Exception as e:
         logger.exception('Email invitation failed for %s', masked)
         return {'channel': 'email', 'ok': False, 'error': str(e)}
+
+    # console 后端只把邮件打进进程日志,收件人永远收不到。这种情况不能回 ok,
+    # 否则前端会告诉用户"邮件已发送",用户会一直等一封不存在的邮件。
+    if is_console_email_backend() and not settings.DEBUG:
+        logger.error(
+            '[Email invite] 邮件通道未配置（EMAIL_BACKEND=console），email=%s', masked
+        )
+        return {
+            'channel': 'email',
+            'ok': False,
+            'error': '邮件通道未配置,请手动把邀请链接发给对方',
+        }
+
+    logger.info('[Email invite] sent to %s', masked)
+    return {'channel': 'email', 'ok': True}

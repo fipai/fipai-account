@@ -17,7 +17,7 @@ from django.utils.decorators import method_decorator
 from django.utils import timezone
 
 from .serializers import (
-    RegisterSerializer, UserSerializer,
+    RegisterSerializer, UserSerializer, ProfileUpdateSerializer,
     SendCodeSerializer, RegisterPhoneSerializer, LoginPhoneSerializer,
     TenantSwitchSerializer,
     RegisterPersonalSerializer, RegisterEnterpriseSerializer,
@@ -29,6 +29,7 @@ from .models import (
 )
 from .sms import generate_code, get_sms_client, SMS_CODE_EXPIRE_MINUTES, SMS_DAILY_LIMIT
 from .authentication import CookieOrHeaderJWTAuthentication
+from .mail import is_console_email_backend
 from .oauth_wechat import WeChatOAuth, WeChatOAuthError
 import accounts.totp_service as totp_service
 from subscriptions.models import Subscription
@@ -71,12 +72,6 @@ def _bind_phone(user, phone: str) -> None:
         raise ValueError('该账号已绑定其它手机号')
     profile.phone = phone
     profile.save(update_fields=['phone'])
-
-
-def _is_console_email_backend() -> bool:
-    """邮件后端是不是 console（只打日志，不真发）。"""
-    backend = (getattr(settings, 'EMAIL_BACKEND', '') or '').lower()
-    return backend.endswith('console.emailbackend')
 
 
 def _login_challenge_response(user) -> Response:
@@ -671,7 +666,7 @@ class OrderListView(generics.ListAPIView):
 
 class ProfileUpdateView(generics.UpdateAPIView):
     """更新个人资料：PATCH /api/auth/profile/（需 JWT）"""
-    serializer_class = UserSerializer
+    serializer_class = ProfileUpdateSerializer
     permission_classes = [IsAuthenticated]
     authentication_classes = [CookieOrHeaderJWTAuthentication]
 
@@ -680,17 +675,15 @@ class ProfileUpdateView(generics.UpdateAPIView):
 
     def update(self, request, *args, **kwargs):
         user = self.request.user
-        # Handle email separately since UserSerializer has it as read_only
-        email = request.data.get('email')
-        if email is not None:
-            user.email = email
-            user.save(update_fields=['email'])
-        # Handle first_name via serializer
-        serializer = self.get_serializer(user, data=request.data, partial=True)
+        serializer = ProfileUpdateSerializer(user, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        if 'first_name' in serializer.validated_data:
-            user.first_name = serializer.validated_data['first_name']
-            user.save(update_fields=['first_name'])
+        changed = []
+        for field in ('first_name', 'email'):
+            if field in serializer.validated_data:
+                setattr(user, field, serializer.validated_data[field])
+                changed.append(field)
+        if changed:
+            user.save(update_fields=changed)
         return Response(UserSerializer(user).data)
 
 
@@ -1180,7 +1173,7 @@ class SendEmailCodeView(generics.GenericAPIView):
 
         # console backend 只把邮件打到进程日志，用户永远收不到。
         # 这种情况下不能回 ok，否则用户会一直等一封不存在的邮件。
-        if _is_console_email_backend() and not settings.DEBUG:
+        if is_console_email_backend() and not settings.DEBUG:
             sms_code.delete()
             logger.error(
                 '[Email code] 邮件通道未配置（EMAIL_BACKEND=console），email=%s purpose=%s',

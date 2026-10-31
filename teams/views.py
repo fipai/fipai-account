@@ -401,7 +401,7 @@ class InvitationViewSet(viewsets.ModelViewSet):
             if not (is_platform_admin or inviter_still_manages):
                 return Response({'error': '无权限取消邀请'}, status=status.HTTP_403_FORBIDDEN)
 
-            invitation.status = 'rejected'
+            invitation.status = 'cancelled'
             invitation.save(update_fields=['status'])
 
         return Response({'message': '邀请已取消'})

@@ -69,6 +69,36 @@ class UserSerializer(serializers.ModelSerializer):
         return profile.avatar_url or None
 
 
+class ProfileUpdateSerializer(serializers.ModelSerializer):
+    """更新个人资料：只有姓名和邮箱可写。
+
+    UserSerializer 是纯读的（read_only_fields = fields），拿它做更新会把
+    first_name 直接丢掉并且照样返回 200 —— 看起来保存成功，其实没落库。
+    """
+
+    class Meta:
+        model = User
+        fields = ('first_name', 'email')
+        extra_kwargs = {
+            'first_name': {'required': False, 'allow_blank': True, 'max_length': 150},
+            'email': {'required': False, 'allow_blank': False},
+        }
+
+    def validate_email(self, value):
+        value = value.strip().lower()
+        if not value:
+            raise serializers.ValidationError('邮箱不能为空。')
+        qs = User.objects.filter(email__iexact=value)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('该邮箱已被注册。')
+        return value
+
+    def validate_first_name(self, value):
+        return value.strip()
+
+
 class RegisterSerializer(serializers.ModelSerializer):
     """注册：username, email, password, name"""
     password = serializers.CharField(write_only=True, min_length=8, style={'input_type': 'password'})

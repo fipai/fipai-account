@@ -39,12 +39,12 @@ def custom_exception_handler(exc, context):
     if response is not None:
         # 将 DRF 的错误格式转换为统一格式
         if isinstance(response.data, dict):
-            # 提取错误信息
-            error_message = response.data.get('detail', str(response.data))
+            # 提取错误信息。字段校验错误是 {field: [ErrorDetail(...)]},
+            # 不能先 str() 再判断 dict —— 那样永远只剩 Python 原样 repr。
+            error_message = response.data.get('detail', response.data)
             if isinstance(error_message, list):
                 error_message = '; '.join(str(e) for e in error_message)
             elif isinstance(error_message, dict):
-                # 处理验证错误
                 errors = []
                 for field, msgs in error_message.items():
                     if isinstance(msgs, list):
@@ -52,6 +52,8 @@ def custom_exception_handler(exc, context):
                     else:
                         errors.append(f"{field}: {msgs}")
                 error_message = '; '.join(errors)
+            else:
+                error_message = str(error_message)
 
             response.data = {
                 'error': error_message,
