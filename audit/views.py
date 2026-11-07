@@ -8,7 +8,7 @@ from django.db.models import Q
 
 from .models import AuditLog
 from .serializers import AuditLogSerializer
-from teams.models import TeamMember
+from fipai.tenancy import managed_tenant_ids
 
 
 class AuditLogListView(generics.ListAPIView):
@@ -22,12 +22,11 @@ class AuditLogListView(generics.ListAPIView):
     def get_queryset(self):
         user = self.request.user
 
-        # 获取用户所在的租户
-        memberships = TeamMember.objects.filter(user=user, status='active')
-        tenant_ids = memberships.values_list('tenant_id', flat=True)
-
+        # 审计日志里有别人的 IP、User-Agent 和操作细节 ——
+        # 整个租户的审计只有 owner/admin 和平台运营能看。
+        # 每个人自己的操作记录谁都看得到。
         queryset = AuditLog.objects.filter(
-            Q(tenant_id__in=tenant_ids) | Q(user=user)
+            Q(tenant_id__in=managed_tenant_ids(user)) | Q(user=user)
         ).distinct().order_by('-created_at')
 
         # 过滤条件
@@ -89,10 +88,8 @@ class AuditLogDetailView(generics.RetrieveAPIView):
     queryset = AuditLog.objects.all()
 
     def get_queryset(self):
+        # 口径必须和列表端一致 —— 否则列表里看不到，点详情却能打开。
         user = self.request.user
-        memberships = TeamMember.objects.filter(user=user, status='active')
-        tenant_ids = memberships.values_list('tenant_id', flat=True)
-
         return AuditLog.objects.filter(
-            Q(tenant_id__in=tenant_ids) | Q(user=user)
+            Q(tenant_id__in=managed_tenant_ids(user)) | Q(user=user)
         ).distinct()

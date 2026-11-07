@@ -22,6 +22,7 @@ class AuditLog(models.Model):
         ('team_invite', '邀请成员'),
         ('team_accept', '接受邀请'),
         ('team_remove', '移除成员'),
+        ('team_update_permissions', '修改成员产品权限'),
         ('tenant_create', '创建租户'),
         ('tenant_update', '更新租户'),
         ('2fa_enable', '启用2FA'),
