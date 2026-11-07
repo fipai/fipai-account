@@ -1,7 +1,11 @@
 """
 Invoices Serializers
 """
+from django.db.models import Q
 from rest_framework import serializers
+
+from subscriptions.models import Subscription
+
 from .models import InvoiceRequest
 
 
@@ -32,7 +36,7 @@ class InvoiceRequestCreateSerializer(serializers.Serializer):
     )
     title = serializers.CharField(min_length=2, max_length=200)
     tax_id = serializers.CharField(max_length=50, required=False, allow_blank=True)
-    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0.01)
+    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0.01, required=False)
     subscription_id = serializers.IntegerField(required=False)
 
     def validate_title(self, value):
@@ -44,3 +48,50 @@ class InvoiceRequestCreateSerializer(serializers.Serializer):
         if value <= 0:
             raise serializers.ValidationError('金额必须大于0')
         return value
+
+    def validate_subscription_id(self, value):
+        """订阅必须是当前用户自己的（或他作为 owner 开的那个租户的）。
+
+        不校验归属的话，任何登录用户都能拿别人的订阅 id 开一张发票申请。
+        """
+        request = self.context.get('request')
+        if request is None:
+            return value
+        if not self._subscription_scope().filter(id=value).exists():
+            raise serializers.ValidationError('订阅不存在或无权访问')
+        return value
+
+    def _subscription_scope(self):
+        """当前用户可访问的订阅范围。"""
+        request = self.context.get('request')
+        scope = Q(user=request.user)
+        tenant = self.context.get('tenant')
+        if tenant is not None:
+            scope |= Q(tenant=tenant)
+        return Subscription.objects.filter(scope)
+
+    def validate(self, attrs):
+        """关联订阅时开票金额必须等于订阅金额，不允许前端自填。"""
+        subscription_id = attrs.get('subscription_id')
+        amount = attrs.get('amount')
+
+        if not subscription_id:
+            if amount is None:
+                raise serializers.ValidationError('缺少开票金额')
+            return attrs
+
+        subscription = Subscription.objects.select_related('plan').filter(id=subscription_id).first()
+        if subscription is None:
+            raise serializers.ValidationError('订阅不存在或无权访问')
+
+        server_amount = subscription.plan.price
+        if subscription.plan.period == 'yearly':
+            server_amount = subscription.plan.yearly_price
+
+        if amount is None:
+            attrs['amount'] = server_amount
+        elif amount != server_amount:
+            raise serializers.ValidationError(
+                f'开票金额与订阅金额不一致，该订阅金额为 {server_amount} 元'
+            )
+        return attrs

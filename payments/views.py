@@ -17,14 +17,16 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from .models import PaymentConflictError, PaymentTransaction, RefundRequest
 from .gateways import get_gateway, get_available_gateways
 from .serializers import PaymentTransactionSerializer, RefundRequestSerializer, RefundRequestCreateSerializer
+from audit.utils import record as record_audit
+from fipai.mixins import WriteProtectedViewSet
 from subscriptions.models import Subscription
 from subscriptions.serializers import SubscriptionSerializer
 
 logger = logging.getLogger(__name__)
 
 
-class PaymentViewSet(viewsets.ModelViewSet):
-    """支付管理"""
+class PaymentViewSet(WriteProtectedViewSet, viewsets.ModelViewSet):
+    """支付管理。订单金额、支付状态由网关回调写入，用户端不提供改写入口。"""
     queryset = PaymentTransaction.objects.all()
     serializer_class = PaymentTransactionSerializer
     permission_classes = [IsAuthenticated]
@@ -34,79 +36,132 @@ class PaymentViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'])
     def create_order(self, request):
-        """创建支付订单"""
+        """创建支付订单。同一笔订阅只保留一笔在途订单。"""
         subscription_id = request.data.get('subscription_id')
         gateway_name = request.data.get('gateway', 'alipay')
 
         if not subscription_id:
             return Response({'error': 'subscription_id is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            subscription = Subscription.objects.get(id=subscription_id, user=request.user)
-        except Subscription.DoesNotExist:
-            return Response({'error': '订阅不存在'}, status=status.HTTP_404_NOT_FOUND)
-
-        if subscription.status != 'pending':
-            return Response({'error': '订阅状态不是待支付'}, status=status.HTTP_400_BAD_REQUEST)
-
-        # 生成订单号 - 格式: FIP{gateway}{timestamp}{random}
-        # 支付宝/微信订单号长度限制内，确保唯一性
-        out_trade_no = f"FIP{gateway.upper()}{timezone.now().strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:6].upper()}"
-
-        # 计算金额
-        amount = subscription.plan.price
-        if subscription.plan.period == 'yearly':
-            amount = subscription.plan.yearly_price
-
-        # 构建回调URL
         base_url = getattr(settings, 'BASE_URL', 'https://account.fipai.cn')
         notify_url = f"{base_url}/api/payments/callback/{gateway_name}/"
 
-        # 创建支付订单
-        payment = PaymentTransaction.objects.create(
-            user=request.user,
-            subscription=subscription,
-            gateway=gateway_name,
-            amount=amount,
-            out_trade_no=out_trade_no,
-            subject=f"{subscription.plan.get_product_display()} {subscription.plan.get_tier_display()}",
-        )
+        # 锁住订阅行直到订单建好：并发下单要串行，否则两次请求各开一笔订单，
+        # 用户手上就有两张能付的二维码 —— 付两次钱。
+        with transaction.atomic():
+            try:
+                subscription = Subscription.objects.select_for_update().get(
+                    id=subscription_id, user=request.user
+                )
+            except Subscription.DoesNotExist:
+                return Response({'error': '订阅不存在'}, status=status.HTTP_404_NOT_FOUND)
 
-        # 调用支付网关
-        try:
-            gateway = get_gateway(gateway_name)
-            result = gateway.create_order(
-                out_trade_no=out_trade_no,
-                amount=amount,
-                subject=payment.subject,
-                notify_url=notify_url,
-                return_url=f"{base_url}/subscriptions"
-            )
+            if subscription.status != 'pending':
+                return Response({'error': '订阅状态不是待支付'}, status=status.HTTP_400_BAD_REQUEST)
 
-            if result['code'] == 0:
+            # 同一笔订阅上还没付掉的订单：直接复用，把同一张二维码再给用户一次。
+            live_order = PaymentTransaction.objects.filter(
+                subscription=subscription,
+                gateway=gateway_name,
+                status='pending',
+            ).order_by('-created_at').first()
+
+            if live_order is not None and live_order.pay_url:
                 return Response({
                     'code': 0,
                     'message': 'success',
                     'data': {
-                        'payment_id': payment.id,
-                        'out_trade_no': out_trade_no,
-                        'trade_no': result['data'].get('trade_no'),
-                        'pay_url': result['data'].get('pay_url'),
-                        'qr_code': result['data'].get('qr_code') or result['data'].get('code_url'),
-                        'amount': str(amount),
-                        'subject': payment.subject,
+                        'payment_id': live_order.id,
+                        'out_trade_no': live_order.out_trade_no,
+                        'trade_no': None,
+                        'pay_url': live_order.pay_url,
+                        'qr_code': live_order.qr_code or None,
+                        'amount': str(live_order.amount),
+                        'subject': live_order.subject,
                     }
                 })
-            else:
-                payment.status = 'closed'
-                payment.save()
-                return Response({'error': result['message']}, status=status.HTTP_400_BAD_REQUEST)
 
-        except Exception as e:
-            logger.error(f"Create payment order failed: {e}")
-            payment.status = 'closed'
-            payment.save()
-            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            # 计算金额
+            amount = subscription.plan.price
+            if subscription.plan.period == 'yearly':
+                amount = subscription.plan.yearly_price
+
+            # 生成订单号 - 格式: FIP{gateway}{timestamp}{random}
+            # 支付宝/微信订单号长度限制内，确保唯一性
+            # 这里必须用 gateway_name：gateway 这个名字在下面才被赋值，
+            # 提前读会直接 UnboundLocalError（这个端点以前从没跑通过）。
+            out_trade_no = f"FIP{gateway_name.upper()}{timezone.now().strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:6].upper()}"
+
+            if live_order is not None:
+                # 上一次下单没拿到支付链接（网关调用失败），那笔留着只会让用户
+                # 拿到两个互相打架的订单号 —— 关掉，重开一笔。
+                live_order.status = 'closed'
+                live_order.save(update_fields=['status', 'updated_at'])
+
+            # 创建支付订单
+            payment = PaymentTransaction.objects.create(
+                user=request.user,
+                subscription=subscription,
+                gateway=gateway_name,
+                amount=amount,
+                out_trade_no=out_trade_no,
+                subject=f"{subscription.plan.get_product_display()} {subscription.plan.get_tier_display()}",
+            )
+
+            # 调用支付网关
+            try:
+                gateway = get_gateway(gateway_name)
+                result = gateway.create_order(
+                    out_trade_no=out_trade_no,
+                    amount=amount,
+                    subject=payment.subject,
+                    notify_url=notify_url,
+                    return_url=f"{base_url}/subscriptions"
+                )
+
+                if result['code'] == 0:
+                    # 支付链接要存下来：下次再点「去支付」时复用同一张二维码，
+                    # 而不是再开一笔订单让用户付两次。
+                    payment.pay_url = result['data'].get('pay_url') or ''
+                    payment.qr_code = (
+                        result['data'].get('qr_code') or result['data'].get('code_url') or ''
+                    )
+                    payment.save(update_fields=['pay_url', 'qr_code', 'updated_at'])
+                    return Response({
+                        'code': 0,
+                        'message': 'success',
+                        'data': {
+                            'payment_id': payment.id,
+                            'out_trade_no': out_trade_no,
+                            'trade_no': result['data'].get('trade_no'),
+                            'pay_url': payment.pay_url or None,
+                            'qr_code': payment.qr_code or None,
+                            'amount': str(amount),
+                            'subject': payment.subject,
+                        }
+                    })
+
+                # 网关返回失败：细节只进日志，不回给终端用户。
+                logger.warning(
+                    'payment_order_rejected',
+                    extra={'gateway': gateway_name, 'error_code': 'gateway_create_failed'},
+                )
+                payment.status = 'closed'
+                payment.save(update_fields=['status', 'updated_at'])
+                return Response(
+                    {'error': '支付通道暂时不可用，请稍后重试'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            except Exception as e:
+                # 异常原文可能带着网关密钥前缀、主机名、内网地址，不能原样回给终端用户。
+                logger.exception('Create payment order failed: %s', e)
+                payment.status = 'closed'
+                payment.save(update_fields=['status', 'updated_at'])
+                return Response(
+                    {'error': '支付通道暂时不可用，请稍后重试'},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
 
     @action(detail=False, methods=['get'])
     def query(self, request):
@@ -230,7 +285,7 @@ class PaymentViewSet(viewsets.ModelViewSet):
         return Response({'code': 0, 'data': gateways})
 
 
-class RefundRequestViewSet(viewsets.ModelViewSet):
+class RefundRequestViewSet(WriteProtectedViewSet, viewsets.ModelViewSet):
     """退款申请管理"""
     queryset = RefundRequest.objects.all()
     permission_classes = [IsAuthenticated]
@@ -259,6 +314,19 @@ class RefundRequestViewSet(viewsets.ModelViewSet):
             amount=transaction.amount,
             reason=reason,
             status='pending'
+        )
+
+        record_audit(
+            'refund_request',
+            request,
+            user=request.user,
+            resource_type='RefundRequest',
+            resource_id=refund.pk,
+            details={
+                'transaction_id': transaction.pk,
+                'amount': str(transaction.amount),
+                'reason': reason,
+            },
         )
 
         return Response(
@@ -396,6 +464,20 @@ class PaymentCallbackView(APIView):
                         callback_data=self._safe_callback_data(
                             gateway_name, trusted_data, trade_status, amount
                         ),
+                    )
+
+                    record_audit(
+                        'payment_callback',
+                        request,
+                        user=payment.user,
+                        resource_type='PaymentTransaction',
+                        resource_id=payment.pk,
+                        details={
+                            'gateway': gateway_name,
+                            'out_trade_no': payment.out_trade_no,
+                            'trade_no': incoming_trade_no,
+                            'amount': str(amount),
+                        },
                     )
 
             return self._response(gateway_name, True)

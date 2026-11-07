@@ -35,28 +35,51 @@ class PaymentTradeNumberMigrationTest(TransactionTestCase):
         )
 
     def tearDown(self):
-        PaymentTransaction.objects.all().delete()
+        # 表还停在 0002，ORM 的 delete() 会先 SELECT 全部字段（含新加的
+        # pay_url / qr_code），列不存在就报错 —— 直接用 SQL 删。
+        with connection.cursor() as cursor:
+            cursor.execute('DELETE FROM payments_transaction')
         MigrationExecutor(connection).migrate([self.migrate_to])
         super().tearDown()
 
+    def _insert_legacy_row(self, out_trade_no, trade_no):
+        """按 0002 时的老结构直接写一行。
+
+        表已经被迁移回 0002，pay_url / qr_code 两列还不存在，
+        用现在的模型 insert 会报「no such column」。
+        """
+        from django.utils import timezone
+
+        now = timezone.now()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO payments_transaction
+                    (user_id, subscription_id, gateway, amount, out_trade_no,
+                     trade_no, status, subject, callback_data, callback_time,
+                     created_at, updated_at, paid_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    self.user.pk,
+                    self.subscription.pk,
+                    'alipay',
+                    Decimal('10.00'),
+                    out_trade_no,
+                    trade_no,
+                    'paid',
+                    'Duplicate migration fixture',
+                    '{}',
+                    None,
+                    now,
+                    now,
+                    now,
+                ],
+            )
+
     def test_migration_rejects_existing_nonempty_gateway_trade_duplicates(self):
-        common = {
-            'user': self.user,
-            'subscription': self.subscription,
-            'gateway': 'alipay',
-            'amount': Decimal('10.00'),
-            'trade_no': 'EXISTING-DUPLICATE-TRADE',
-            'status': 'paid',
-            'subject': 'Duplicate migration fixture',
-        }
-        PaymentTransaction.objects.create(
-            out_trade_no='MIGRATION-DUPLICATE-ONE',
-            **common,
-        )
-        PaymentTransaction.objects.create(
-            out_trade_no='MIGRATION-DUPLICATE-TWO',
-            **common,
-        )
+        self._insert_legacy_row('MIGRATION-DUPLICATE-ONE', 'EXISTING-DUPLICATE-TRADE')
+        self._insert_legacy_row('MIGRATION-DUPLICATE-TWO', 'EXISTING-DUPLICATE-TRADE')
 
         with self.assertRaises(RuntimeError) as raised:
             MigrationExecutor(connection).migrate([self.migrate_to])

@@ -56,6 +56,12 @@ class PaymentTransaction(models.Model):
     # 商品描述
     subject = models.CharField('商品描述', max_length=200)
 
+    # 支付链接：网关下单后给用户的跳转地址 / 二维码。
+    # 存下来是为了重试下单时能把同一张二维码再给一次，而不是又开一笔新订单 ——
+    # 两笔订单都能被付款，等于收两次钱。
+    pay_url = models.TextField('支付链接', blank=True, default='')
+    qr_code = models.TextField('支付二维码', blank=True, default='')
+
     # 回调信息
     callback_data = models.JSONField('回调数据', default=dict, blank=True)
     callback_time = models.DateTimeField('回调时间', null=True, blank=True)

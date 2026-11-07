@@ -188,6 +188,147 @@ class InvoiceRequestCreateTest(InvoiceAPITestBase):
         self.assertEqual(resp.status_code, 201)
 
 
+class InvoiceSubscriptionScopeTest(InvoiceAPITestBase):
+    """开票申请不能拿别人的订阅，金额也不能前端自填。"""
+
+    def test_cannot_invoice_other_users_subscription(self):
+        """别人的订阅 id 必须被拒"""
+        other_plan = SubscriptionPlan.objects.create(
+            product='decisionops',
+            tier='basic',
+            name='DecisionOps Basic',
+            period='monthly',
+            price=Decimal('199.00'),
+        )
+        other_subscription = Subscription.objects.create(
+            user=self.other_user,
+            plan=other_plan,
+            status='active',
+        )
+
+        resp = self.client.post(
+            '/api/invoices/',
+            {
+                'invoice_type': 'normal',
+                'title': '越权测试公司',
+                'subscription_id': other_subscription.id,
+            },
+            format='json',
+            **self._auth_headers()
+        )
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(InvoiceRequest.objects.filter(user=self.user).count(), 0)
+
+    def test_amount_derived_from_subscription(self):
+        """关联订阅时金额由服务端按订阅价推导"""
+        resp = self.client.post(
+            '/api/invoices/',
+            {
+                'invoice_type': 'normal',
+                'title': '按订阅开票公司',
+                'subscription_id': self.subscription.id,
+            },
+            format='json',
+            **self._auth_headers()
+        )
+
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(Decimal(resp.data['amount']), Decimal('99.00'))
+        self.assertEqual(resp.data['subscription'], self.subscription.id)
+
+    def test_amount_must_match_subscription(self):
+        """金额与订阅价不一致必须被拒"""
+        resp = self.client.post(
+            '/api/invoices/',
+            {
+                'invoice_type': 'normal',
+                'title': '金额不一致公司',
+                'subscription_id': self.subscription.id,
+                'amount': '1.00',
+            },
+            format='json',
+            **self._auth_headers()
+        )
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(InvoiceRequest.objects.filter(user=self.user).count(), 0)
+
+    def test_yearly_subscription_uses_yearly_price(self):
+        """年付订阅按年价开票"""
+        yearly_plan = SubscriptionPlan.objects.create(
+            product='agenticorcha',
+            tier='professional',
+            name='AgenticOrcha Pro 年付',
+            period='yearly',
+            price=Decimal('100.00'),
+        )
+        yearly_subscription = Subscription.objects.create(
+            user=self.user,
+            plan=yearly_plan,
+            status='active',
+        )
+
+        resp = self.client.post(
+            '/api/invoices/',
+            {
+                'invoice_type': 'normal',
+                'title': '年付开票公司',
+                'subscription_id': yearly_subscription.id,
+            },
+            format='json',
+            **self._auth_headers()
+        )
+
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(Decimal(resp.data['amount']), Decimal('1000.00'))
+
+    def test_invoice_requires_owner_tenant(self):
+        """没有企业租户时不能开票，也不该静默建出 tenant=None 的记录"""
+        TeamMember.objects.filter(tenant=self.tenant, user=self.user).delete()
+
+        resp = self.client.post(
+            '/api/invoices/',
+            {
+                'invoice_type': 'normal',
+                'title': '无租户公司',
+                'amount': '99.00',
+            },
+            format='json',
+            **self._auth_headers()
+        )
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(InvoiceRequest.objects.filter(user=self.user).count(), 0)
+
+    def test_invoice_tenant_is_deterministic(self):
+        """有多个 owner 租户时，归属是确定的那个，而不是数据库碰巧返回的那个"""
+        second_tenant = Tenant.objects.create(
+            name='Second Invoice Tenant',
+            slug='second-invoice-tenant',
+        )
+        TeamMember.objects.create(
+            tenant=second_tenant,
+            user=self.user,
+            role='owner',
+            status='active'
+        )
+
+        resp = self.client.post(
+            '/api/invoices/',
+            {
+                'invoice_type': 'normal',
+                'title': '多租户公司',
+                'amount': '99.00',
+            },
+            format='json',
+            **self._auth_headers()
+        )
+
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.data['tenant'], min(self.tenant.id, second_tenant.id))
+
+
 class InvoiceRequestQueryTest(InvoiceAPITestBase):
     """发票查询测试"""
 
