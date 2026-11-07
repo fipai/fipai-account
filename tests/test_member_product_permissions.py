@@ -334,3 +334,129 @@ class DeadPermissionHelpersRemovedTests(TestCase):
     def test_model_has_no_product_access_helper(self):
         self.assertFalse(hasattr(TeamMember, 'has_product_access'))
         self.assertFalse(hasattr(TeamMember, 'set_product_permission'))
+
+
+class NewSubscriptionAppearsForInheritingMembersTests(TestCase):
+    """公司以后新买的产品，继承型成员要**自动**拿到 —— 白名单型成员不受影响。
+
+    这是第 6 轮留下的缺口：语义定下来的时候没有配套的回归测试，
+    所以「以后再买一个产品会怎样」一直是没人验证过的空白。
+    两种成员的差别正是这两种语义的全部区别：
+
+    - 继承型（``product_permissions = {}``）→ 公司买了什么他就有什么，
+      不需要管理员再动一次权限；
+    - 白名单型（非空 map）→ 公司买了新的**也不会**给他，
+      否则「严格白名单」就名存实亡了。
+    """
+
+    def setUp(self):
+        self.client = APIClient()
+        self.owner = User.objects.create_user(
+            username='newsub_owner', email='newsub_owner@example.com', password='Passw0rd123'
+        )
+        self.inheriting_user = User.objects.create_user(
+            username='newsub_inheriting', email='newsub_inh@example.com', password='Passw0rd123'
+        )
+        self.allowlist_user = User.objects.create_user(
+            username='newsub_allowlist', email='newsub_allow@example.com', password='Passw0rd123'
+        )
+        self.tenant = Tenant.objects.create(
+            name='NewSub Tenant', slug='newsub-tenant', owner=self.owner,
+            status='active', is_active=True,
+        )
+        self.owner_membership = TeamMember.objects.create(
+            tenant=self.tenant, user=self.owner, role='owner', status='active'
+        )
+        self.inheriting_membership = TeamMember.objects.create(
+            tenant=self.tenant, user=self.inheriting_user, role='member', status='active'
+        )
+        self.allowlist_membership = TeamMember.objects.create(
+            tenant=self.tenant, user=self.allowlist_user, role='member', status='active',
+            product_permissions={'datacognis': {'access': True}},
+        )
+        self._subscribe('datacognis')
+        self.client.force_authenticate(user=self.owner)
+
+    def _subscribe(self, product):
+        plan = SubscriptionPlan.objects.create(
+            product=product,
+            tier='professional',
+            period='monthly',
+            name=f'{product} 专业版',
+            price='99.00',
+        )
+        return Subscription.objects.create(
+            user=self.owner,
+            plan=plan,
+            tenant=self.tenant,
+            status='active',
+            start_date=timezone.now(),
+            end_date=timezone.now() + datetime.timedelta(days=30),
+        )
+
+    def _members_payload(self):
+        response = self.client.get(f'/api/tenants/{self.tenant.id}/members/')
+        self.assertEqual(response.status_code, 200)
+        return {item['user_id']: item for item in response.data}
+
+    def test_inheriting_member_picks_up_a_newly_bought_product(self):
+        before = self._members_payload()
+        self.assertEqual(before[self.inheriting_user.id]['accessible_products'], ['datacognis'])
+
+        self._subscribe('decisionops')
+
+        after = self._members_payload()
+        self.assertEqual(
+            after[self.inheriting_user.id]['accessible_products'],
+            ['datacognis', 'decisionops'],
+            '公司新买的产品，继承型成员应该自动拿到',
+        )
+        self.assertTrue(after[self.inheriting_user.id]['inherits_products'])
+
+    def test_allow_list_member_does_not_pick_up_a_newly_bought_product(self):
+        """白名单型成员不该因为公司买了新的就自动拿到 —— 否则「严格白名单」名存实亡。"""
+        self._subscribe('decisionops')
+
+        payload = self._members_payload()
+        self.assertEqual(
+            payload[self.allowlist_user.id]['accessible_products'],
+            ['datacognis'],
+            '白名单型成员不该自动获得公司新买的产品',
+        )
+        self.assertFalse(payload[self.allowlist_user.id]['inherits_products'])
+
+    def test_token_scope_follows_the_same_rule(self):
+        """令牌里的 product_scopes 与界面显示必须同步变化。"""
+        self._subscribe('decisionops')
+
+        self.inheriting_membership.refresh_from_db()
+        allowlist_membership = TeamMember.objects.get(id=self.allowlist_membership.id)
+
+        self.assertEqual(
+            get_membership_product_scopes(self.inheriting_membership),
+            ['datacognis', 'decisionops'],
+        )
+        self.assertEqual(
+            get_membership_product_scopes(allowlist_membership),
+            ['datacognis'],
+        )
+
+        payload = self._members_payload()
+        self.assertEqual(
+            payload[self.inheriting_user.id]['accessible_products'],
+            get_membership_product_scopes(self.inheriting_membership),
+        )
+        self.assertEqual(
+            payload[self.allowlist_user.id]['accessible_products'],
+            get_membership_product_scopes(allowlist_membership),
+        )
+
+    def test_expired_subscription_does_not_leak_into_access(self):
+        """过期的订阅不算「公司已开通」 —— 否则买了又到期的人还留着产品权限。"""
+        self._subscribe('decisionops')
+        Subscription.objects.filter(plan__product='decisionops').update(
+            end_date=timezone.now() - datetime.timedelta(days=1)
+        )
+
+        payload = self._members_payload()
+        self.assertEqual(payload[self.inheriting_user.id]['accessible_products'], ['datacognis'])

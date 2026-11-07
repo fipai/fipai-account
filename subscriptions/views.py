@@ -50,7 +50,10 @@ class SubscriptionViewSet(WriteProtectedViewSet, viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Subscription.objects.filter(user=self.request.user)
+        # select_related 是必须的：序列化时 plan_detail 走 plan 外键、tenant_name 走 tenant 外键，
+        # 不 JOIN 就是每行两次额外查询（实测 1 笔订阅 5 条查询、10 笔 23 条 = 3 + 2N）。
+        # tenant 可空，Django 会用 LEFT JOIN，不影响「还没绑工作空间」的订阅照样显示。
+        return Subscription.objects.filter(user=self.request.user).select_related('plan', 'tenant')
 
     def create(self, request, *args, **kwargs):
         """创建订阅"""
