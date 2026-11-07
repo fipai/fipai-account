@@ -10,10 +10,10 @@ class SubscriptionPlan(models.Model):
     """套餐定义"""
 
     PRODUCT_CHOICES = [
-        ('datacognis', 'DataCognis 数据认知平台'),
-        ('agenticorcha', 'AgenticOrcha 智能体编排平台'),
-        ('decisionops', 'DecisionOps 智策运营平台'),
-        ('businessbuilder', 'BusinessBuilder 业务构建平台'),
+        ('datacognis', 'DataCognis 柯西数据平台'),
+        ('agenticorcha', 'AgenticOrcha 奥察智能体平台'),
+        ('decisionops', 'DecisionOps 智策运营大脑'),
+        ('businessbuilder', 'BusinessBuilder 必捷业务集成平台'),
     ]
 
     TIER_CHOICES = [

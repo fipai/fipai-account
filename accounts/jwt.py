@@ -210,11 +210,15 @@ def get_active_tenant_memberships(user):
 
 
 def get_active_tenant_membership(user, tenant_id=None):
-    """Resolve an active membership, defaulting to the first active tenant."""
+    """Resolve an active membership, defaulting to the first active tenant.
+
+    按成员关系 id 排序：没有 ordering 时默认落在哪个租户取决于数据库返回顺序，
+    同一个人不同时间登录可能落到不同租户。最早的成员关系 = 最早加入的公司。
+    """
     memberships = get_active_tenant_memberships(user)
     if tenant_id is not None:
         memberships = memberships.filter(tenant_id=tenant_id)
-    return memberships.first()
+    return memberships.order_by("id").first()
 
 
 def get_membership_product_scopes(membership):
@@ -228,15 +232,11 @@ def get_membership_product_scopes(membership):
             end_date__gt=timezone.now(),
         ).values_list("plan__product", flat=True)
     )
-    permissions = membership.product_permissions
-    if not isinstance(permissions, dict) or not permissions:
-        return sorted(subscribed_products)
-    return sorted(
-        product
-        for product in subscribed_products
-        if isinstance(permissions.get(product), dict)
-        and permissions[product].get("access") is True
-    )
+    # 口径只有一处 —— 见 fipai/products.py。界面显示的「这个成员能用哪些产品」
+    # 走同一个函数，两边不会报出两个不同的答案。
+    from fipai.products import resolve_product_access
+
+    return resolve_product_access(subscribed_products, membership.product_permissions)
 
 
 def build_tenant_claims(user, tenant_id=None):
@@ -261,12 +261,16 @@ def build_tenant_claims(user, tenant_id=None):
             enterprise_id=membership.tenant_id,
             product_scopes=get_membership_product_scopes(membership),
             roles=[membership.role],
+            # tenant_type 说的是**当前工作空间**的类型（Tenant.type），
+            # 不是账号的类型 —— 账号类型是注册时选的，两者在「管理员后台建号」
+            # 「个人用户付费开通公司」这些路径上本来就不一样。
+            tenant_type=membership.tenant.type,
         )
-    # Phase 9 — 个人/企业区分（向后兼容：缺 profile 的旧用户不写 claim）
+    # account_type 说的是**这个账号**是什么类型（注册时选的）。
+    # 向后兼容：缺 profile 的旧用户不写这个 claim。
     profile = getattr(user, "profile", None)
     if profile is not None:
         claims["account_type"] = profile.account_type
-        claims["tenant_type"] = profile.account_type
 
     # Cross-product SSO identity claims (Phase: FIP Account Identity Unification)
     # 让 orcha.fipai.cn / cognis.fipai.cn / ops.fipai.cn 直接从 JWT 读到真名/邮箱/头像,
@@ -415,6 +419,41 @@ def revoke_auth_session_from_access_token(
         revoked_at__isnull=True,
     ).update(revoked_at=timezone.now(), revoked_reason=reason)
     return bool(updated)
+
+
+def resolve_session_user_ids(raw_tokens) -> set:
+    """Return the user ids of the server-side sessions named by the given tokens.
+
+    只有数据库里真实存在的会话才算数 —— 否则伪造一个 token 就能把
+    「登出」记到别人账上。
+    """
+    from .models import AuthSession
+
+    sids = []
+    for raw in raw_tokens:
+        if not raw:
+            continue
+        # Token 构造时会校验 token_type，access 和 refresh 各试一次。
+        token = None
+        for token_class in (FIPAccessToken, FIPRefreshToken):
+            try:
+                token = token_class(raw)
+                break
+            except Exception:
+                continue
+        if token is None:
+            continue
+        try:
+            sids.append(uuid.UUID(str(token.payload.get("sid"))))
+        except Exception:
+            continue
+
+    if not sids:
+        return set()
+    return set(
+        AuthSession.objects.filter(sid__in=sids).values_list('user_id', flat=True)
+    )
+
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     """Compatibility serializer that never issues a non-family refresh token."""

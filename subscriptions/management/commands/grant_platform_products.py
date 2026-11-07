@@ -79,12 +79,21 @@ class Command(BaseCommand):
         now = timezone.now()
         deadline = now + datetime.timedelta(days=365 * years)
 
+        # 授权前先记下每个人**原本**能用哪些产品。
+        # product_permissions 为空 = 继承公司全部产品；往这种 map 里加一条，
+        # 它就变成严格白名单，没写进去的产品全被收走 ——
+        # 「授权」不该顺带削掉别人原有的权限。
+        access_before = {
+            member.pk: self._effective_products(member)
+            for member in members
+        }
+
         for product in products:
             plan = self._ensure_plan(product, dry_run)
             self._ensure_subscription(tenant, plan, now, deadline, dry_run)
 
         for member in members:
-            self._ensure_permissions(member, products, dry_run)
+            self._ensure_permissions(member, products, access_before[member.pk], dry_run)
 
         if dry_run:
             self.stdout.write(self.style.WARNING('dry-run：以上改动均未写库'))
@@ -150,12 +159,34 @@ class Command(BaseCommand):
         subscription.save()
         self.stdout.write(f'  重新生效订阅: {plan.name}')
 
-    def _ensure_permissions(self, member, products, dry_run: bool) -> None:
+    def _effective_products(self, member) -> set:
+        """这个成员**当前**实际能用哪些产品（订阅 ∩ 授权）。"""
+        from fipai.products import inherits_all_products, resolve_product_access
+
+        subscribed = set(
+            Subscription.objects.filter(
+                tenant_id=member.tenant_id,
+                status='active',
+                end_date__gt=timezone.now(),
+            ).values_list('plan__product', flat=True)
+        )
+        if inherits_all_products(member.product_permissions):
+            return subscribed
+        return set(resolve_product_access(subscribed, member.product_permissions))
+
+    def _ensure_permissions(self, member, products, access_before, dry_run: bool) -> None:
         permissions = dict(member.product_permissions or {})
         changed = False
-        for product in products:
+        # 先把「原本就能用的」显式写回去 —— 不然 map 变白名单时会收走它们。
+        for product in sorted(access_before):
             current = permissions.get(product)
-            if not isinstance(current, dict) or current.get('access') is not True:
+            if not (isinstance(current, dict) and current.get('access') is True):
+                permissions[product] = {'access': True}
+                changed = True
+        # 再授予平台产品。
+        for product in sorted(set(products)):
+            current = permissions.get(product)
+            if not (isinstance(current, dict) and current.get('access') is True):
                 permissions[product] = {'access': True, 'role': 'platform_admin'}
                 changed = True
         if not changed:
