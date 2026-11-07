@@ -284,6 +284,10 @@ def build_tenant_claims(user, tenant_id=None):
             claims["display_name"] = profile.display_name
         if profile.avatar_url:
             claims["avatar_url"] = profile.avatar_url
+        if profile.phone:
+            # C 端家庭应用（积跬/督学/教练）靠手机号做身份桥：
+            # customer 验签 JWT 后拿 phone 查本地 family_token 实现免登录。
+            claims["phone"] = profile.phone
     return claims
 
 
