@@ -21,6 +21,7 @@ from .serializers import (
     SendCodeSerializer, RegisterPhoneSerializer, LoginPhoneSerializer,
     TenantSwitchSerializer,
     RegisterPersonalSerializer, RegisterEnterpriseSerializer,
+    RegisterJoinSerializer,
     LoginEmailSerializer, SendEmailCodeSerializer,
 )
 from .models import (
@@ -30,11 +31,17 @@ from .models import (
 from .sms import generate_code, get_sms_client, SMS_CODE_EXPIRE_MINUTES, SMS_DAILY_LIMIT
 from .authentication import CookieOrHeaderJWTAuthentication
 from .mail import is_console_email_backend
+from audit.utils import record as record_audit
 from .oauth_wechat import WeChatOAuth, WeChatOAuthError
 import accounts.totp_service as totp_service
 from subscriptions.models import Subscription
 from payments.models import PaymentTransaction
-from teams.models import TeamMember
+from teams.models import TeamMember, Invitation
+from teams.invitations import (
+    InvitationJoinError,
+    assert_invitation_joinable,
+    bind_invitation_member,
+)
 from tenants.models import Tenant
 from django.contrib.auth.hashers import check_password
 
@@ -72,6 +79,34 @@ def _bind_phone(user, phone: str) -> None:
         raise ValueError('该账号已绑定其它手机号')
     profile.phone = phone
     profile.save(update_fields=['phone'])
+
+
+def _registration_identifier_conflict(phone: str, email: str):
+    """注册时的账号标识冲突检查，返回错误文案（没冲突就返回 None）。
+
+    两个坑：
+
+    1. **手机号可能已经被绑在别的账号上。** ``AccountProfile.phone`` 是唯一列，
+       而 username 不一定是手机号（admin 后台建的账号 username 是 admin@fipai.cn）。
+       注册时直接建档会撞唯一约束 → IntegrityError → HTTP 500。
+    2. **邮箱不唯一。** ``User.email`` 没有唯一约束，两个账号可以共用一个邮箱；
+       而登录是按邮箱解析用户的（``union(username, email)``），
+       于是后注册的那个账号**永远登不进去** —— 用户以为注册成功了，
+       密码也对，但每次登录都落到另一个账号上。
+
+    所以注册前要自己查一遍，把这两件事变成明确的 400。
+    """
+    from .models import AccountProfile
+
+    if phone:
+        bound = AccountProfile.objects.filter(phone=phone).select_related('user').first()
+        if bound is not None:
+            return '该手机号已绑定其它账号，请直接登录或联系客服找回'
+    if email:
+        exists = User.objects.filter(email__iexact=email).exists()
+        if exists:
+            return '该邮箱已注册，请直接登录'
+    return None
 
 
 def _login_challenge_response(user) -> Response:
@@ -302,6 +337,14 @@ class RegisterPhoneView(generics.GenericAPIView):
         from .jwt import issue_token_pair
 
         access, refresh = issue_token_pair(user)
+        record_audit(
+            'register',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'method': 'phone'},
+        )
         response = Response({
             'access': access,
             'refresh': refresh,
@@ -360,6 +403,14 @@ class LoginPhoneView(generics.GenericAPIView):
 
         if challenge_response is not None:
             return challenge_response
+        record_audit(
+            'login',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'method': 'phone'},
+        )
         response = Response({'access': access, 'refresh': refresh})
         _set_sso_cookies(request, response, access, refresh)
         return response
@@ -382,6 +433,14 @@ class RegisterView(generics.CreateAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
+        record_audit(
+            'register',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'method': 'email'},
+        )
         return Response(
             {'message': '注册成功', 'user_id': user.pk},
             status=status.HTTP_201_CREATED,
@@ -446,6 +505,14 @@ class LoginView(generics.GenericAPIView):
 
         from .jwt import issue_token_pair
         access, refresh = issue_token_pair(user)
+        record_audit(
+            'login',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'method': 'password'},
+        )
         response = Response({'access': access, 'refresh': refresh})
         _set_sso_cookies(request, response, access, refresh)
         return response
@@ -596,14 +663,31 @@ class LogoutView(generics.GenericAPIView):
         # Try every distinct credential. A malformed/stale cookie must not
         # prevent a valid body/header token from revoking its server-side family.
         from .jwt import (
+            resolve_session_user_ids,
             revoke_auth_session_from_access_token,
             revoke_auth_session_from_token,
         )
 
-        for raw_refresh in dict.fromkeys(filter(None, refresh_candidates)):
+        distinct_refreshes = list(dict.fromkeys(filter(None, refresh_candidates)))
+        distinct_accesses = list(dict.fromkeys(filter(None, access_candidates)))
+
+        # 登出端点本身不认证，「谁登出的」只能从被撤销的服务端会话反查。
+        revoked_user_ids = resolve_session_user_ids(distinct_refreshes + distinct_accesses)
+
+        for raw_refresh in distinct_refreshes:
             revoke_auth_session_from_token(raw_refresh, reason="logout")
-        for raw_access in dict.fromkeys(filter(None, access_candidates)):
+        for raw_access in distinct_accesses:
             revoke_auth_session_from_access_token(raw_access, reason="logout")
+
+        if revoked_user_ids:
+            record_audit(
+                'logout',
+                request,
+                user=User.objects.filter(pk__in=revoked_user_ids).first(),
+                resource_type='User',
+                resource_id=sorted(revoked_user_ids)[0],
+                details={'session_count': len(revoked_user_ids)},
+            )
 
         response = Response({"ok": True})
         _clear_sso_cookies(request, response)
@@ -616,9 +700,14 @@ class SubscriptionView(generics.RetrieveAPIView):
     authentication_classes = [CookieOrHeaderJWTAuthentication]
 
     def retrieve(self, request, *args, **kwargs):
+        # 只看真正还生效的订阅。
+        # 全项目没有任何代码把 status 置成 'expired'，过期订阅永远停在 'active' ——
+        # 只按 status 过滤就会把 30 天前就到期的那条报成「活跃」，
+        # 而同一时刻 /api/subscriptions/active/ 又说它不在了，前后端自相矛盾。
         latest_sub = Subscription.objects.filter(
             user=request.user,
-            status='active'
+            status='active',
+            end_date__gt=timezone.now(),
         ).select_related('plan').order_by('-end_date').first()
 
         if not latest_sub:
@@ -684,7 +773,16 @@ class ProfileUpdateView(generics.UpdateAPIView):
                 changed.append(field)
         if changed:
             user.save(update_fields=changed)
-        return Response(UserSerializer(user).data)
+        if changed:
+            record_audit(
+                'profile_update',
+                request,
+                user=user,
+                resource_type='User',
+                resource_id=user.pk,
+                details={'fields': changed},
+            )
+        return Response(UserSerializer(user, context={'request': request}).data)
 
 
 class PasswordChangeView(generics.CreateAPIView):
@@ -714,6 +812,13 @@ class PasswordChangeView(generics.CreateAPIView):
 
         from .jwt import revoke_all_auth_sessions
         revoke_all_auth_sessions(user, reason='password_changed')
+        record_audit(
+            'password_change',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+        )
         response = Response({'detail': '密码修改成功'})
         _clear_sso_cookies(request, response)
         return response
@@ -810,6 +915,14 @@ class TwoFactorAuthVerifyView(generics.GenericAPIView):
                 tfa.save(update_fields=['enabled', 'updated_at'])
                 from .jwt import revoke_all_auth_sessions
                 revoke_all_auth_sessions(request.user, reason='2fa_enabled')
+                record_audit(
+                    '2fa_enable',
+                    request,
+                    user=request.user,
+                    resource_type='TwoFactorAuth',
+                    resource_id=tfa.pk,
+                    details={'method': tfa.method},
+                )
 
             response = Response({'ok': True, 'message': '2FA 启用成功'})
             _clear_sso_cookies(request, response)
@@ -920,6 +1033,13 @@ class TwoFactorAuthDisableView(generics.GenericAPIView):
 
         from .jwt import revoke_all_auth_sessions
         revoke_all_auth_sessions(user, reason='2fa_disabled')
+        record_audit(
+            '2fa_disable',
+            request,
+            user=user,
+            resource_type='TwoFactorAuth',
+            resource_id=tfa.pk,
+        )
         response = Response({'ok': True, 'message': '2FA 已禁用'})
         _clear_sso_cookies(request, response)
         return response
@@ -965,15 +1085,21 @@ class AccountDeletionRequestView(generics.GenericAPIView):
         user = request.user
         reason = request.data.get('reason', '')
 
-        # 检查是否已有待处理的注销申请
+        # 检查是否已有在途的注销申请。
+        # 只看 pending 不够：approved 还没确认、completed 已经注销过，
+        # 这两种状态下再开一条新申请都是在制造重复记录。
         existing = AccountDeletionRequest.objects.filter(
             user=user,
-            status='pending'
-        ).first()
+            status__in=('pending', 'approved', 'completed')
+        ).order_by('-requested_at').first()
 
         if existing:
+            if existing.status == 'completed':
+                message = '账户已注销'
+            else:
+                message = '已有待处理的注销申请，请等待处理完成'
             return Response(
-                {'error': '已有待处理的注销申请，请等待处理完成'},
+                {'error': message},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -1039,12 +1165,31 @@ class AccountDeleteConfirmView(generics.GenericAPIView):
         if not user.check_password(password):
             return Response({'error': '密码错误'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 获取或创建待处理的注销申请
-        deletion_request, created = AccountDeletionRequest.objects.get_or_create(
-            user=user,
-            status='pending',
-            defaults={'reason': '用户主动注销'}
-        )
+        # 复用最近一条注销申请，而不是再开一条新的。
+        # 以前 get_or_create(status='pending') 碰上已完成的申请会重新开一条，
+        # 于是同一个账号被反复注销、反复匿名化，审计里也留下一串重复记录。
+        deletion_request = AccountDeletionRequest.objects.filter(
+            user=user
+        ).order_by('-requested_at').first()
+
+        if deletion_request is None:
+            deletion_request = AccountDeletionRequest.objects.create(
+                user=user,
+                reason='用户主动注销',
+                status='pending'
+            )
+        elif deletion_request.status == 'completed':
+            return Response(
+                {'error': '账户已注销'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        elif deletion_request.status == 'rejected':
+            # 被驳回过 = 用户重新申请，应该是一条新记录，不是把旧的翻出来。
+            deletion_request = AccountDeletionRequest.objects.create(
+                user=user,
+                reason=request.data.get('reason') or deletion_request.reason or '用户主动注销',
+                status='pending'
+            )
 
         # 执行数据匿名化
         # 1. 保留租户和订阅记录（审计需要）
@@ -1055,10 +1200,53 @@ class AccountDeleteConfirmView(generics.GenericAPIView):
         user.last_name = ''
         user.is_active = False
 
+        # 档案里的个人信息同样要清。
+        # 以前只清了 User 上的字段，AccountProfile 里的真名、头像、手机号、
+        # 微信标识全都留着 —— 而且 display_name 会被 build_tenant_claims
+        # 写进每一个 JWT，等于「注销」之后真名还在继续对外发。
+        profile = AccountProfile.objects.filter(user=user).first()
+        if profile is not None:
+            profile.display_name = ''
+            profile.avatar_url = ''
+            profile.phone = None
+            profile.wechat_unionid = ''
+            profile.wechat_openid = ''
+            profile.region = ''
+            profile.save(update_fields=[
+                'display_name', 'avatar_url', 'phone',
+                'wechat_unionid', 'wechat_openid', 'region', 'updated_at',
+            ])
+
+        # 成员关系也要断：人已经注销了，成员列表里还挂着一个 active 成员是假的。
+        # 与「移除成员」端点同一语义（置 disabled 而不是删行），保留关系本身供审计追溯。
+        TeamMember.objects.filter(user=user, status='active').update(status='disabled')
+
+        # 他名下的工作空间要交给还在的人 ——
+        # Tenant.owner 是个已经注销的人指着的话，剩下的人里没人能接任
+        # （授予 owner 只有 owner 能做），这个租户就永久没人能管了。
+        from teams.services import handover_tenant_ownership
+        for tenant, successor in handover_tenant_ownership(user):
+            record_audit(
+                'tenant_owner_handover',
+                request,
+                tenant=tenant,
+                resource_type='Tenant',
+                resource_id=tenant.pk,
+                details={
+                    'reason': 'account_deletion',
+                    'new_owner_user_id': successor.id if successor else None,
+                    'tenant_suspended': successor is None,
+                },
+            )
+
         # 如果有 2FA，禁用它
         TwoFactorAuth.objects.filter(user=user).delete()
 
         user.save()
+
+        # 会话也一并撤销 —— 人已经不在了，会话表里不该还挂着「活跃」。
+        from .jwt import revoke_all_auth_sessions
+        revoke_all_auth_sessions(user, reason='account_deletion')
 
         # 更新注销申请状态
         deletion_request.status = 'completed'
@@ -1066,6 +1254,17 @@ class AccountDeleteConfirmView(generics.GenericAPIView):
         deletion_request.data_anonymized = True
         deletion_request.anonymized_at = timezone.now()
         deletion_request.save()
+
+        # 审计里不写邮箱等个人信息 —— 注销的意义就是把 PII 清掉，
+        # 留在这里等于白注销。
+        record_audit(
+            'account_deletion',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'reason': deletion_request.reason},
+        )
 
         # 清除 SSO cookies
         response = Response({'ok': True, 'message': '账户已注销'})
@@ -1224,6 +1423,12 @@ class RegisterPersonalView(generics.GenericAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # 手机号可能已经绑在别的账号上（username 不一定是手机号），
+        # 邮箱也必须唯一 —— 否则后注册的账号永远登不进去。
+        conflict = _registration_identifier_conflict(phone, email)
+        if conflict:
+            return Response({'error': conflict}, status=status.HTTP_400_BAD_REQUEST)
+
         user = User.objects.create_user(
             username=identifier,
             email=email,
@@ -1246,6 +1451,15 @@ class RegisterPersonalView(generics.GenericAPIView):
         from .jwt import issue_token_pair
 
         access, refresh = issue_token_pair(user)
+        record_audit(
+            'register',
+            request,
+            user=user,
+            tenant=tenant,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'account_type': 'personal'},
+        )
         response = Response(
             {
                 'access': access,
@@ -1295,6 +1509,12 @@ class RegisterEnterpriseView(generics.GenericAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # 手机号可能已经绑在别的账号上（username 不一定是手机号），
+        # 邮箱也必须唯一 —— 否则后注册的账号永远登不进去。
+        conflict = _registration_identifier_conflict(phone, email)
+        if conflict:
+            return Response({'error': conflict}, status=status.HTTP_400_BAD_REQUEST)
+
         uscc = d['uscc'].upper()
         if Tenant.objects.filter(uscc=uscc).exists():
             return Response(
@@ -1337,6 +1557,18 @@ class RegisterEnterpriseView(generics.GenericAPIView):
         from .jwt import issue_token_pair
 
         access, refresh = issue_token_pair(user)
+        record_audit(
+            'register',
+            request,
+            user=user,
+            tenant=tenant,
+            resource_type='User',
+            resource_id=user.pk,
+            details={
+                'account_type': 'enterprise',
+                'company_name': d['company_name'],
+            },
+        )
         response = Response(
             {
                 'access': access,
@@ -1345,6 +1577,116 @@ class RegisterEnterpriseView(generics.GenericAPIView):
                 'tenant_id': tenant.id,
                 'tenant_name': tenant.name,
                 'company_name': d['company_name'],
+            },
+            status=status.HTTP_201_CREATED,
+        )
+        _set_sso_cookies(request, response, access, refresh)
+        return response
+
+
+class RegisterJoinView(generics.GenericAPIView):
+    """加入已有公司：POST /api/auth/register/join/
+
+    Body: { name, phone|email, code, password, tos_accepted, invite_code }
+    注册即加入邀请方的租户 —— 不新建租户，也不用再填企业资质。
+    """
+    permission_classes = [AllowAny]
+    serializer_class = RegisterJoinSerializer
+
+    @transaction.atomic
+    def post(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        d = serializer.validated_data
+
+        phone = d.get('phone', '')
+        email = d.get('email', '')
+        identifier = _resolve_register_identifier(phone, email)
+        by_phone = bool(phone)
+
+        valid_code = _consume_sms_code(
+            phone or email, d['code'], purpose='register', by_phone=by_phone,
+        )
+        if valid_code is None:
+            return Response(
+                {'error': '验证码无效或已过期'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if User.objects.filter(username=identifier).exists():
+            return Response(
+                {'error': '该账号已注册,请直接登录'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # 手机号可能已经绑在别的账号上（username 不一定是手机号），
+        # 邮箱也必须唯一 —— 否则后注册的账号永远登不进去。
+        conflict = _registration_identifier_conflict(phone, email)
+        if conflict:
+            return Response({'error': conflict}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            invitation = (
+                Invitation.objects.select_for_update()
+                .select_related('tenant', 'invited_by')
+                .get(code=d['invite_code'])
+            )
+        except Invitation.DoesNotExist:
+            return Response(
+                {'error': '邀请码无效或已失效'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        try:
+            assert_invitation_joinable(invitation, email=email, phone=phone)
+        except InvitationJoinError as exc:
+            return Response({'error': exc.message}, status=exc.status_code)
+
+        user = User.objects.create_user(
+            username=identifier,
+            email=email,
+            password=d['password'],
+            first_name=d['name'][:30],
+        )
+
+        valid_code.is_used = True
+        valid_code.save(update_fields=['is_used'])
+
+        AccountProfile.objects.create(
+            user=user,
+            account_type='enterprise',
+            phone=phone or None,
+            display_name=d['name'],
+            tos_accepted_at=timezone.now(),
+        )
+        member = bind_invitation_member(invitation, user)
+
+        from .jwt import issue_token_pair
+
+        access, refresh = issue_token_pair(user)
+        record_audit(
+            'register',
+            request,
+            user=user,
+            tenant=invitation.tenant,
+            resource_type='User',
+            resource_id=user.pk,
+            details={
+                'account_type': 'enterprise',
+                'joined_via_invitation': True,
+                'invitation_id': invitation.pk,
+                'role': member.role,
+            },
+        )
+        response = Response(
+            {
+                'access': access,
+                'refresh': refresh,
+                'account_type': 'enterprise',
+                'tenant_id': invitation.tenant_id,
+                'tenant_name': invitation.tenant.name,
+                'role': member.role,
+                'joined': True,
             },
             status=status.HTTP_201_CREATED,
         )
@@ -1391,6 +1733,14 @@ class LoginEmailView(generics.GenericAPIView):
         from .jwt import issue_token_pair
 
         access, refresh = issue_token_pair(user)
+        record_audit(
+            'login',
+            request,
+            user=user,
+            resource_type='User',
+            resource_id=user.pk,
+            details={'method': 'email'},
+        )
         response = Response({'access': access, 'refresh': refresh})
         _set_sso_cookies(request, response, access, refresh)
         return response

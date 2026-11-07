@@ -81,8 +81,16 @@ class SubscriptionStateMachineTest(TestCase):
         subscription = Subscription.objects.get(id=subscription_id)
         self.assertEqual(subscription.status, "pending")
 
-    def test_subscription_activate_requires_pending_status(self):
-        """开通必须要求 pending 状态"""
+    def test_subscription_activate_requires_a_paid_order(self):
+        """开通必须有已支付的订单。
+
+        以前这里卡的是「状态必须是 pending」。但支付成功时
+        PaymentTransaction.mark_paid() 会把订阅直接置为 active ——
+        那是「钱已收」的事实。只认 pending 的话，用户付完钱点「确认开通」
+        会被 400 挡回去，永远开不出租户。
+
+        所以真正的闸门是「有没有已支付的订单」，状态本身不再是条件。
+        """
         user = self.user_model.objects.create_user(
             username="13800020102",
             password="Passw0rd123"
@@ -91,7 +99,7 @@ class SubscriptionStateMachineTest(TestCase):
         subscription = Subscription.objects.create(
             user=user,
             plan=plan,
-            status="active"  # Not pending
+            status="active"  # 状态对，但没有付款记录
         )
 
         self.client.force_authenticate(user=user)
@@ -101,8 +109,8 @@ class SubscriptionStateMachineTest(TestCase):
         }, format="json")
 
         self.assertEqual(resp.status_code, 400)
-        # Error message: "订阅状态不是待开通" (subscription status is not pending)
-        self.assertIn("待开通", resp.data.get("error", ""))
+        self.assertIn("尚未支付", resp.data.get("error", ""))
+        self.assertEqual(Tenant.objects.filter(owner=user).count(), 0)
 
     def test_subscription_activate_with_paid_payment(self):
         """支付完成后可以开通订阅"""
@@ -150,8 +158,12 @@ class SubscriptionStateMachineTest(TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("尚未支付", resp.data.get("error", ""))
 
-    def test_subscription_activate_twice_fails(self):
-        """重复开通返回错误"""
+    def test_subscription_activate_twice_is_idempotent(self):
+        """重复开通返回同一个租户，不会建出第二个租户。
+
+        以前第二次开通直接 400。用户点两次「确认开通」（或者前端重试）
+        就会看到报错，明明第一下已经成功了 —— 报错比重复更让人困惑。
+        """
         user = self.user_model.objects.create_user(
             username="13800020105",
             password="Passw0rd123",
@@ -168,13 +180,16 @@ class SubscriptionStateMachineTest(TestCase):
             "tenant_name": "Corp Tenant"
         }, format="json")
         self.assertEqual(resp.status_code, 200)
+        first_tenant_id = resp.data["tenant_id"]
 
-        # Second activation should fail
+        # Second activation returns the same tenant
         resp = self.client.post(f"/api/subscriptions/{subscription.id}/activate/", {
             "company_email": "owner@corp.com",
             "tenant_name": "Corp Tenant 2"
         }, format="json")
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["tenant_id"], first_tenant_id)
+        self.assertEqual(Tenant.objects.filter(owner=user).count(), 1)
 
     def test_cancel_subscription_changes_status(self):
         """取消订阅后状态变更"""

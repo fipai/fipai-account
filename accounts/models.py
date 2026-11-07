@@ -9,6 +9,25 @@ import json
 import uuid
 
 
+def user_display_name(user):
+    """用户的展示名，取值优先级：档案显示名 → 姓名 → 用户名。
+
+    Django 默认的 auth.User **没有** name 属性，所以序列化字段写
+    source='user.name' 时 DRF 会抛 SkipField —— 那个字段直接从响应里消失，
+    不报错、不留痕，接口看着正常但前端永远拿不到值。
+    展示名一律走这个函数，别再散着写 source='....name'。
+    """
+    if user is None:
+        return ''
+    profile = getattr(user, 'profile', None)
+    return (
+        getattr(profile, 'display_name', '')
+        or user.first_name
+        or user.username
+        or ''
+    )
+
+
 class TwoFactorAuth(models.Model):
     """二次认证配置"""
 

@@ -131,6 +131,12 @@ if USE_POSTGRES:
             'HOST': os.environ.get('DB_HOST', 'localhost'),
             'PORT': os.environ.get('DB_PORT', '5432'),
             'OPTIONS': {'connect_timeout': 10},
+            # RDS 走公网端点，每次请求新建连接要 70ms+，
+            # 相当于每个请求都白扔一次 TCP+TLS+认证。开启连接复用后，
+            # 每个工作线程各持一条长连接（线程数 8 → 最多 8 条，RDS 上限 420）。
+            'CONN_MAX_AGE': int(os.environ.get('DB_CONN_MAX_AGE', '0')),
+            # 长连接被 RDS 断开或主备切换后仍可能被复用，启用健康检查让 Django 先验活。
+            'CONN_HEALTH_CHECKS': True,
         }
     }
 else:

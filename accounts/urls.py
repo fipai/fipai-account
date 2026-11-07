@@ -6,7 +6,7 @@ from .views import (
     CookieTokenRefreshView, LogoutView, TenantListView, TenantSwitchView,
     TwoFactorAuthSetupView, TwoFactorAuthVerifyView, TwoFactorAuthDisableView, TwoFactorAuthStatusView,
     AccountDeletionRequestView, AccountDeletionStatusView, AccountDeleteConfirmView,
-    RegisterPersonalView, RegisterEnterpriseView,
+    RegisterPersonalView, RegisterEnterpriseView, RegisterJoinView,
     LoginEmailView, SendEmailCodeView,
     WeChatLoginView, WeChatOAuthCallbackView,
 )
@@ -23,6 +23,7 @@ urlpatterns = [
     # Phase 9 — 个人 / 企业注册 + 邮箱登录 + 邮箱验证码
     path('register/personal/', RegisterPersonalView.as_view(), name='auth-register-personal'),
     path('register/enterprise/', RegisterEnterpriseView.as_view(), name='auth-register-enterprise'),
+    path('register/join/', RegisterJoinView.as_view(), name='auth-register-join'),
     path('login/email/', LoginEmailView.as_view(), name='auth-login-email'),
     path('send-email-code/', SendEmailCodeView.as_view(), name='auth-send-email-code'),
 

@@ -105,3 +105,83 @@ class InvitationDeliveryTest(TestCase):
         self.assertFalse(
             TeamMember.objects.filter(tenant=self.tenant, user=invitee).exists()
         )
+
+
+class TenantEndpointInvitationDeliveryTest(TestCase):
+    """POST /api/tenants/{id}/invite/ 也必须真发信并如实回报。
+
+    这条路径和 /api/teams/invitations/ 用的是同一个模型，但曾经只建记录不发送 ——
+    邀请链接除了建邀请的人没人知道。
+    """
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = get_user_model().objects.create_user(
+            username="tenant_invite_owner",
+            email="tenant_owner@example.com",
+            password="Passw0rd123",
+        )
+        self.tenant = Tenant.objects.create(
+            name="Tenant Invite Tenant",
+            slug="tenant-invite-tenant",
+            owner=self.user,
+            status="active",
+            is_active=True,
+        )
+        TeamMember.objects.create(
+            tenant=self.tenant, user=self.user, role="owner", status="active"
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def _invite(self):
+        return self.client.post(
+            f"/api/tenants/{self.tenant.id}/invite/",
+            {"email": "tenant-invitee@example.com", "role": "member"},
+            format="json",
+        )
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend", DEBUG=False
+    )
+    def test_console_backend_reports_delivery_failure(self):
+        response = self._invite()
+
+        self.assertEqual(response.status_code, 201)
+        delivery = response.data["delivery"]
+        self.assertFalse(delivery["ok"])
+        self.assertIn("邮件通道未配置", delivery["error"])
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend", DEBUG=False
+    )
+    def test_real_backend_reports_delivery_success(self):
+        response = self._invite()
+
+        self.assertEqual(response.status_code, 201)
+        delivery = response.data["delivery"]
+        self.assertTrue(delivery["ok"])
+        self.assertEqual(delivery["channel"], "email")
+
+    def test_invitation_record_is_created(self):
+        response = self._invite()
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(response.data["code"])
+        self.assertTrue(
+            Invitation.objects.filter(
+                tenant=self.tenant, email="tenant-invitee@example.com"
+            ).exists()
+        )
+
+    def test_member_of_inactive_tenant_cannot_invite(self):
+        """租户停用后不该还能继续拉人。"""
+        self.tenant.status = "cancelled"
+        self.tenant.is_active = False
+        self.tenant.save(update_fields=["status", "is_active"])
+
+        response = self._invite()
+
+        self.assertIn(response.status_code, (403, 404))
+        self.assertFalse(
+            Invitation.objects.filter(email="tenant-invitee@example.com").exists()
+        )

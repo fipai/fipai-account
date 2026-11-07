@@ -45,7 +45,9 @@ class PostgreSQLAuthenticationConcurrencyTests(TransactionTestCase):
         close_old_connections()
         try:
             barrier.wait(timeout=10)
-            response = APIClient().post(url, data, format="json")
+            # secure=True：生产环境开着 SECURE_SSL_REDIRECT，http 请求会被 301 到
+            # https，测试拿到的是重定向响应而不是业务响应。
+            response = APIClient().post(url, data, format="json", secure=True)
             return response.status_code
         finally:
             close_old_connections()

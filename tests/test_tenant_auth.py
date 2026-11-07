@@ -178,7 +178,11 @@ class TenantAuthTest(TestCase):
         self.assertNotIn("agenticorcha", claims_b["product_scopes"])
 
     def test_password_login_keeps_first_active_tenant_default(self):
-        expected = TeamMember.objects.filter(user=self.user, status="active").first()
+        # 按成员关系 id 排序 = 加入顺序。TeamMember 没有默认 ordering，
+        # 以前这个断言用无序的 .first()，落哪个租户取决于数据库返回顺序。
+        expected = TeamMember.objects.filter(
+            user=self.user, status="active"
+        ).order_by("id").first()
         self.client.credentials()
 
         response = self.client.post(
