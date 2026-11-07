@@ -98,6 +98,47 @@ class Tenant(models.Model):
         return self.type == 'enterprise'
 
 
+class TenantOnboarding(models.Model):
+    """公司接入 AI 自运行的接入记录。
+
+    一家公司一条：注册后选了哪条路径（从零开始 / 已有公司）、想让 AI 承担什么业务、
+    AI 可以自主到哪一档。这些是「人机分工」的起点 —— 真正跑起来的自治场景由
+    DecisionOps 的策略与 mandate 承载，不是在这里生成的。
+    """
+
+    PATH_CHOICES = [
+        ('from_zero', '从零开始创建新公司'),
+        ('existing_company', '已有公司，引入 AI 自运行'),
+    ]
+
+    AUTONOMY_CHOICES = [
+        ('assist', 'AI 给建议，人来决策'),
+        ('approve', 'AI 执行，关键动作人审'),
+        ('auto', '授权范围内 AI 自主执行'),
+    ]
+
+    tenant = models.OneToOneField(
+        Tenant, on_delete=models.CASCADE, related_name='onboarding', verbose_name='租户',
+    )
+    path = models.CharField(
+        '接入路径', max_length=32, choices=PATH_CHOICES, blank=True, default='',
+    )
+    goal = models.TextField('想让 AI 承担的公司业务', blank=True, default='')
+    autonomy = models.CharField(
+        '授权档位', max_length=32, choices=AUTONOMY_CHOICES, blank=True, default='',
+    )
+    capabilities = models.JSONField('选中的业务能力', default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "tenants_tenantonboarding"
+        verbose_name = "公司接入记录"
+
+    def __str__(self):
+        return f"{self.tenant.name} · {self.get_path_display() or '未接入'}"
+
+
 class Domain(models.Model):
     """域名绑定"""
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name='domains')

@@ -70,17 +70,11 @@ class TeamMember(models.Model):
     def is_admin(self):
         return self.role in ('owner', 'admin')
 
-    def has_product_access(self, product: str) -> bool:
-        """检查用户是否有某产品的访问权限"""
-        perms = self.product_permissions.get(product, {})
-        return perms.get('access', False)
-
-    def set_product_permission(self, product: str, access: bool, role: str = 'member'):
-        """设置产品权限"""
-        if 'product_permissions' not in self.product_permissions:
-            self.product_permissions = {}
-        self.product_permissions[product] = {'access': access, 'role': role}
-        self.save(update_fields=['product_permissions'])
+    # 原来这里有 has_product_access() / set_product_permission() 两个方法，
+    # 全项目无人调用；而且 has_product_access 对 {} 返回 False ——
+    # 与真实语义（{} = 继承公司全部产品）正好相反，留着会把后来的人带沟里。
+    # 权限判定统一走 fipai/products.py:resolve_product_access()，
+    # 改权限走 PUT /api/teams/members/{id}/update_permissions/。
 
 
 class Invitation(models.Model):
