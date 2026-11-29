@@ -14,7 +14,7 @@ from .serializers import InvoiceRequestSerializer, InvoiceRequestCreateSerialize
 from .pdf import generate_invoice_pdf
 from audit.utils import record as record_audit
 from fipai.mixins import WriteProtectedViewSet
-from fipai.tenancy import managed_tenant_ids
+from fipai.tenancy import current_workspace_membership, managed_tenant_ids
 from subscriptions.models import Subscription
 from teams.models import TeamMember
 from tenants.eligibility import eligible_tenant_filters
@@ -46,14 +46,27 @@ class InvoiceRequestViewSet(WriteProtectedViewSet, viewsets.ModelViewSet):
 
         return InvoiceRequest.objects.filter(own | managed).distinct()
 
-    def _resolve_billing_tenant(self, user):
+    def _resolve_billing_tenant(self, request):
         """返回用于开票的企业租户，没有则返回 None。
 
-        原来用 memberships.first() —— TeamMember 没有 ordering，命中哪个 owner 租户
-        完全取决于数据库返回顺序；而且一个 owner 租户都没有时会静默建出
-        tenant=None 的发票申请，运营那边看不出票是谁开的。
+        优先用**当前工作空间**（令牌里的租户上下文）——
+        人在 B 公司提交的发票申请，不该开到 A 公司名下。
+        以前固定取「最早的 owner 租户」，多工作空间的人会把账开到别的公司名下，
+        而发票抬头、税号、金额都是按「这张票开给谁」填的。
+
+        仍然要求 owner 角色：开票是公司财务动作，admin 不自动具备这个权限
+        （与「租户信息只让 owner 改」的口径一致）。
+
+        当前工作空间定不下来时（令牌里没有租户、或租户已失效），
+        退回最早的一个 owner 租户 —— 与原有行为一致。
         """
-        membership = (
+        user = request.user
+
+        membership = current_workspace_membership(request, user)
+        if membership is not None and membership.role == 'owner':
+            return membership.tenant
+
+        fallback = (
             TeamMember.objects
             .filter(
                 user=user,
@@ -65,11 +78,11 @@ class InvoiceRequestViewSet(WriteProtectedViewSet, viewsets.ModelViewSet):
             .order_by('tenant_id')
             .first()
         )
-        return membership.tenant if membership else None
+        return fallback.tenant if fallback else None
 
     def create(self, request, *args, **kwargs):
         """用户提交发票申请"""
-        tenant = self._resolve_billing_tenant(request.user)
+        tenant = self._resolve_billing_tenant(request)
         if tenant is None:
             return Response(
                 {'error': '当前账号没有可开票的企业租户，请先创建或加入企业后再申请发票'},

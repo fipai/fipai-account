@@ -213,6 +213,10 @@ class AuthSession(models.Model):
 class LoginChallenge(models.Model):
     """One-time second-factor challenge; the bearer is never persisted."""
 
+    #: 二次因子最多试几次。超过就作废 —— 6 位验证码可以爆破，
+    #: 没有上限时一个 challenge 就够试出全部组合。
+    MAX_ATTEMPTS = 5
+
     challenge_hash = models.CharField(max_length=64, unique=True, db_index=True)
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,

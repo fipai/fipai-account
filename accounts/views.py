@@ -32,6 +32,7 @@ from .sms import generate_code, get_sms_client, SMS_CODE_EXPIRE_MINUTES, SMS_DAI
 from .authentication import CookieOrHeaderJWTAuthentication
 from .mail import is_console_email_backend
 from audit.utils import record as record_audit
+from fipai.tenancy import scope_to_workspace
 from .oauth_wechat import WeChatOAuth, WeChatOAuthError
 import accounts.totp_service as totp_service
 from subscriptions.models import Subscription
@@ -56,6 +57,140 @@ def _requires_two_factor(user) -> bool:
         return bool(user.two_factor_auth.enabled)
     except TwoFactorAuth.DoesNotExist:
         return False
+
+
+# ── 判断留痕的公共入口 ────────────────────────────────────────────────
+#
+# 频控、唯一性这类判定没有候选池 —— 判据是「计数 vs 上限」或「有没有撞上」，
+# 不是「从几个选项里选一个」。所以 candidates 显式为空数组（候选池为 0），
+# 不是漏填 —— 契约层要求键始终在。
+
+
+def _mask_phone(phone: str) -> str:
+    """手机号留痕只留头尾 —— 判断表是新表，别把完整号码再抄一份进去。"""
+    phone = phone or ''
+    return f'{phone[:3]}****{phone[-4:]}' if len(phone) >= 7 else phone
+
+
+def _mask_email(email: str) -> str:
+    email = email or ''
+    return f'{email[:2]}***{email[-6:]}' if len(email) > 8 else email
+
+
+def _record_threshold_gate(
+    *, point, branch, subject_type, subject_id, summary, used=None, limit=None,
+    constraints=None, rejected_reason=None, principal_user=None, action_type=None,
+    tenant=None,
+):
+    """阈值闸判定的留痕（无候选池）。"""
+    from audit.judgement import record_decision
+
+    gate_constraints = list(constraints or [])
+    if used is not None:
+        gate_constraints.append(f'已占用 {used}')
+    if limit is not None:
+        gate_constraints.append(f'上限 {limit}')
+
+    record_decision(
+        point=point,
+        branch=branch,
+        subject_type=subject_type,
+        subject_id=subject_id,
+        tenant=tenant,
+        action_type=action_type,
+        summary=summary,
+        rejected_reason=rejected_reason,
+        candidates=[],
+        tradeoffs=[],
+        constraints=gate_constraints,
+        principal_user=principal_user,
+    )
+
+
+def _record_uscc_uniqueness(request, branch, *, uscc, holders, rejected_reason=None):
+    """统一社会信用代码唯一性判定的留痕。
+
+    候选池是「已经占用这个代码的工作空间」—— 撞上了就是撞上了，
+    不因为代码格式像什么就放过。
+    """
+    from audit.judgement import candidate, record_decision
+
+    candidates = [
+        candidate(
+            tid, f'已占用该代码的工作空间「{name}」', selected=False,
+            attributes={'tenant_id': tid},
+        )
+        for tid, name in holders
+    ]
+
+    record_decision(
+        point='enterprise_uscc_uniqueness',
+        branch=branch,
+        subject_type='enterprise_uscc',
+        subject_id=uscc,
+        action_ref=f'uscc:{uscc}',
+        action_type='account.register_enterprise',
+        summary=(
+            f'统一社会信用代码 {uscc} 未被占用'
+            if branch == 'ALLOW'
+            else f'统一社会信用代码 {uscc} 已被占用'
+        ),
+        rejected_reason=rejected_reason,
+        candidates=candidates,
+        tradeoffs=[],
+        constraints=[
+            '统一社会信用代码全局唯一',
+            '比较前统一转大写',
+        ],
+        principal_type='service',
+        principal_id='account.registration',
+    )
+
+
+def _record_deletion_state(request, branch, *, rejected_reason=None, pool=None, chosen=None):
+    """注销状态判定的留痕。
+
+    候选池是这个人的注销申请记录 —— 判定问的是
+    「该沿用哪一条 / 能不能再开一条」。
+    """
+    from audit.judgement import candidate, record_decision
+
+    pool = pool or []
+    candidates = [
+        candidate(
+            r.pk, f'注销申请（{r.status}）',
+            selected=(chosen is not None and r.pk == chosen.pk),
+            attributes={'status': r.status, 'requested_at': r.requested_at.isoformat()},
+        )
+        for r in pool
+    ]
+    if chosen is not None and not any(r.pk == chosen.pk for r in pool):
+        candidates.append(candidate(
+            chosen.pk, f'新建注销申请（{chosen.status}）', selected=True,
+            attributes={'status': chosen.status, 'requested_at': chosen.requested_at.isoformat()},
+        ))
+
+    record_decision(
+        point='account_deletion_state',
+        branch=branch,
+        subject_type='account_deletion_request',
+        subject_id=(chosen.pk if chosen is not None else
+                    (pool[0].pk if pool else request.user.pk)),
+        action_ref=f"user:{request.user.pk}",
+        action_type='account.deletion',
+        summary=(
+            f'注销申请状态判定：{branch}'
+            + (f'，沿用申请 {chosen.pk}' if chosen is not None else '')
+        ),
+        rejected_reason=rejected_reason,
+        candidates=candidates,
+        tradeoffs=[],
+        constraints=[
+            '在途状态：pending / approved / completed',
+            'completed 之后不允许再开新申请',
+        ],
+        principal_user=request.user,
+    )
 
 
 def _find_user_by_phone(phone: str):
@@ -247,6 +382,18 @@ class SendCodeView(generics.GenericAPIView):
         ).count()
 
         if today_count >= SMS_DAILY_LIMIT:
+            _record_threshold_gate(
+                point='sms_daily_limit',
+                branch='REJECT_DAILY_LIMIT',
+                subject_type='sms_phone',
+                subject_id=_mask_phone(phone),
+                summary=f'手机号 {_mask_phone(phone)} 当日发送次数已用完（{today_count}/{SMS_DAILY_LIMIT}）',
+                used=today_count,
+                limit=SMS_DAILY_LIMIT,
+                constraints=[f'用途 {purpose}', '窗口：UTC 自然日'],
+                rejected_reason=f'当日发送次数已达上限 {SMS_DAILY_LIMIT}',
+                action_type='auth.send_code',
+            )
             return Response(
                 {'error': f'该手机号今天发送次数已用完（{SMS_DAILY_LIMIT}次）'},
                 status=status.HTTP_429_TOO_MANY_REQUESTS
@@ -261,6 +408,18 @@ class SendCodeView(generics.GenericAPIView):
             code=code,
             purpose=purpose,
             expires_at=timezone.now() + timezone.timedelta(minutes=SMS_CODE_EXPIRE_MINUTES),
+        )
+
+        _record_threshold_gate(
+            point='sms_daily_limit',
+            branch='ALLOW',
+            subject_type='sms_phone',
+            subject_id=_mask_phone(phone),
+            summary=f'手机号 {_mask_phone(phone)} 当日发送计数 {today_count + 1}/{SMS_DAILY_LIMIT}',
+            used=today_count + 1,
+            limit=SMS_DAILY_LIMIT,
+            constraints=[f'用途 {purpose}', '窗口：UTC 自然日'],
+            action_type='auth.send_code',
         )
 
         # 发送短信
@@ -704,10 +863,17 @@ class SubscriptionView(generics.RetrieveAPIView):
         # 全项目没有任何代码把 status 置成 'expired'，过期订阅永远停在 'active' ——
         # 只按 status 过滤就会把 30 天前就到期的那条报成「活跃」，
         # 而同一时刻 /api/subscriptions/active/ 又说它不在了，前后端自相矛盾。
-        latest_sub = Subscription.objects.filter(
+        subs = Subscription.objects.filter(
             user=request.user,
             status='active',
             end_date__gt=timezone.now(),
+        )
+        # 而且只按**当前工作空间**算。这个端点报的是「当前订阅」——
+        # 一个人在 A、B 两家公司各买了一个产品，这里原来只按 user 过滤，
+        # 跨工作空间按到期时间取「最晚的那条」→ 在 B 公司的人看到的是
+        # A 公司的产品和金额（DecisionOps「设置 → 计费 → 当前订阅」的数据源）。
+        latest_sub = scope_to_workspace(
+            subs, request, user=request.user
         ).select_related('plan').order_by('-end_date').first()
 
         if not latest_sub:
@@ -736,8 +902,14 @@ class OrderListView(generics.ListAPIView):
     authentication_classes = [CookieOrHeaderJWTAuthentication]
 
     def list(self, request, *args, **kwargs):
-        payments = PaymentTransaction.objects.filter(
-            user=request.user
+        # 账单历史同样按**当前工作空间**收窄：这个列表显示在当前工作空间的
+        # 计费页里，每一行只有套餐名和金额、没有工作空间标签 ——
+        # 不收窄的话，A 公司的订单会出现在 B 公司的账单历史里。
+        payments = scope_to_workspace(
+            PaymentTransaction.objects.filter(user=request.user),
+            request,
+            user=request.user,
+            related_prefix='subscription__',
         ).select_related('subscription__plan').order_by('-created_at')
 
         orders = [{
@@ -949,8 +1121,22 @@ class TwoFactorAuthVerifyView(generics.GenericAPIView):
                 challenge is None
                 or challenge.used_at is not None
                 or challenge.expires_at <= now
-                or challenge.attempts >= 5
             ):
+                self._record_two_factor_decision(
+                    request, 'REJECT_CHALLENGE_INVALID',
+                    rejected_reason='challenge 不存在、已用或已过期',
+                    challenge=challenge,
+                )
+                return self._invalid_response()
+
+            if challenge.attempts >= LoginChallenge.MAX_ATTEMPTS:
+                self._record_two_factor_decision(
+                    request, 'REJECT_LOCKED_OUT',
+                    rejected_reason=(
+                        f'已试 {challenge.attempts} 次，达到上限 {LoginChallenge.MAX_ATTEMPTS}'
+                    ),
+                    challenge=challenge,
+                )
                 return self._invalid_response()
 
             user = challenge.user
@@ -962,6 +1148,11 @@ class TwoFactorAuthVerifyView(generics.GenericAPIView):
             if not user.is_active or tfa is None or not tfa.secret:
                 challenge.attempts += 1
                 challenge.save(update_fields=['attempts'])
+                self._record_two_factor_decision(
+                    request, 'REJECT_NO_TFA',
+                    rejected_reason='账号不可用或二次因子未启用',
+                    challenge=challenge,
+                )
                 return self._invalid_response()
 
             try:
@@ -977,6 +1168,11 @@ class TwoFactorAuthVerifyView(generics.GenericAPIView):
             if not valid_totp and not valid_backup:
                 challenge.attempts += 1
                 challenge.save(update_fields=['attempts'])
+                self._record_two_factor_decision(
+                    request, 'REJECT_INVALID_CODE',
+                    rejected_reason='验证码不匹配',
+                    challenge=challenge,
+                )
                 return self._invalid_response()
 
             if valid_backup:
@@ -987,6 +1183,11 @@ class TwoFactorAuthVerifyView(generics.GenericAPIView):
                 used_backup = True
             challenge.used_at = now
             challenge.save(update_fields=['used_at'])
+
+            self._record_two_factor_decision(
+                request, 'ALLOW', challenge=challenge,
+                summary_extra='（使用备用码）' if used_backup else '',
+            )
 
             from .jwt import issue_token_pair
             access, refresh = issue_token_pair(user)
@@ -1002,6 +1203,43 @@ class TwoFactorAuthVerifyView(generics.GenericAPIView):
         response = Response(response_data)
         _set_sso_cookies(request, response, access, refresh)
         return response
+
+
+    def _record_two_factor_decision(
+            self, request, branch, *, rejected_reason=None, challenge=None, summary_extra='',
+        ):
+            """二次因子验证判定的留痕。
+
+            候选池为空：判据是「尝试次数 vs 上限」和「验证码是否匹配」，
+            不是从几个选项里选一个。
+            """
+            from audit.judgement import record_decision
+
+            attempts = getattr(challenge, 'attempts', None)
+            user = getattr(challenge, 'user', None)
+
+            record_decision(
+                point='two_factor_lockout',
+                branch=branch,
+                subject_type='login_challenge',
+                subject_id=getattr(challenge, 'pk', 'unknown'),
+                action_ref=f"login_challenge:{getattr(challenge, 'pk', '')}",
+                action_type='auth.two_factor_verify',
+                summary=(
+                    f'二次因子验证通过{summary_extra}'
+                    if branch == 'ALLOW'
+                    else f'二次因子验证拒绝：{rejected_reason}'
+                ),
+                rejected_reason=rejected_reason,
+                candidates=[],
+                tradeoffs=[],
+                constraints=[
+                    f'最大尝试次数 {LoginChallenge.MAX_ATTEMPTS}',
+                    f'已尝试次数 {attempts if attempts is not None else "（无 challenge）"}',
+                    '因子顺序：totp → 备用码',
+                ],
+                principal_user=user,
+            )
 
 
 class TwoFactorAuthDisableView(generics.GenericAPIView):
@@ -1088,16 +1326,25 @@ class AccountDeletionRequestView(generics.GenericAPIView):
         # 检查是否已有在途的注销申请。
         # 只看 pending 不够：approved 还没确认、completed 已经注销过，
         # 这两种状态下再开一条新申请都是在制造重复记录。
-        existing = AccountDeletionRequest.objects.filter(
-            user=user,
-            status__in=('pending', 'approved', 'completed')
-        ).order_by('-requested_at').first()
+        existing_requests = list(
+            AccountDeletionRequest.objects.filter(
+                user=user,
+                status__in=('pending', 'approved', 'completed')
+            ).order_by('-requested_at')
+        )
+        existing = existing_requests[0] if existing_requests else None
 
         if existing:
             if existing.status == 'completed':
                 message = '账户已注销'
+                branch = 'REJECT_ALREADY_DELETED'
             else:
                 message = '已有待处理的注销申请，请等待处理完成'
+                branch = 'REJECT_EXISTING_REQUEST'
+            _record_deletion_state(
+                request, branch, rejected_reason=message,
+                pool=existing_requests, chosen=None,
+            )
             return Response(
                 {'error': message},
                 status=status.HTTP_400_BAD_REQUEST
@@ -1108,6 +1355,11 @@ class AccountDeletionRequestView(generics.GenericAPIView):
             user=user,
             reason=reason,
             status='pending'
+        )
+
+        _record_deletion_state(
+            request, 'ALLOW_NEW_REQUEST',
+            pool=existing_requests, chosen=deletion_request,
         )
 
         return Response({
@@ -1168,9 +1420,10 @@ class AccountDeleteConfirmView(generics.GenericAPIView):
         # 复用最近一条注销申请，而不是再开一条新的。
         # 以前 get_or_create(status='pending') 碰上已完成的申请会重新开一条，
         # 于是同一个账号被反复注销、反复匿名化，审计里也留下一串重复记录。
-        deletion_request = AccountDeletionRequest.objects.filter(
-            user=user
-        ).order_by('-requested_at').first()
+        request_pool = list(
+            AccountDeletionRequest.objects.filter(user=user).order_by('-requested_at')
+        )
+        deletion_request = request_pool[0] if request_pool else None
 
         if deletion_request is None:
             deletion_request = AccountDeletionRequest.objects.create(
@@ -1178,7 +1431,16 @@ class AccountDeleteConfirmView(generics.GenericAPIView):
                 reason='用户主动注销',
                 status='pending'
             )
+            _record_deletion_state(
+                request, 'ALLOW_NEW_REQUEST',
+                pool=request_pool, chosen=deletion_request,
+            )
         elif deletion_request.status == 'completed':
+            _record_deletion_state(
+                request, 'REJECT_ALREADY_DELETED',
+                rejected_reason='账户已注销',
+                pool=request_pool, chosen=None,
+            )
             return Response(
                 {'error': '账户已注销'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -1189,6 +1451,15 @@ class AccountDeleteConfirmView(generics.GenericAPIView):
                 user=user,
                 reason=request.data.get('reason') or deletion_request.reason or '用户主动注销',
                 status='pending'
+            )
+            _record_deletion_state(
+                request, 'ALLOW_NEW_AFTER_REJECTED',
+                pool=request_pool, chosen=deletion_request,
+            )
+        else:
+            _record_deletion_state(
+                request, 'ALLOW_REUSE_PENDING',
+                pool=request_pool, chosen=deletion_request,
             )
 
         # 执行数据匿名化
@@ -1340,6 +1611,18 @@ class SendEmailCodeView(generics.GenericAPIView):
             created_at__gte=one_hour_ago,
         ).count()
         if recent >= hourly_limit:
+            _record_threshold_gate(
+                point='email_code_hourly_limit',
+                branch='REJECT_HOURLY_LIMIT',
+                subject_type='email',
+                subject_id=_mask_email(email),
+                summary=f'邮箱 {_mask_email(email)} 一小时内发送次数已用完（{recent}/{hourly_limit}）',
+                used=recent,
+                limit=hourly_limit,
+                constraints=[f'用途 {purpose}', '窗口：滚动 1 小时'],
+                rejected_reason=f'一小时内发送次数已达上限 {hourly_limit}',
+                action_type='auth.send_email_code',
+            )
             return Response(
                 {'error': f'发送过于频繁,请 {60} 分钟后再试'},
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -1351,6 +1634,18 @@ class SendEmailCodeView(generics.GenericAPIView):
             code=code,
             purpose=purpose,
             expires_at=timezone.now() + timezone.timedelta(minutes=SMS_CODE_EXPIRE_MINUTES),
+        )
+
+        _record_threshold_gate(
+            point='email_code_hourly_limit',
+            branch='ALLOW',
+            subject_type='email',
+            subject_id=_mask_email(email),
+            summary=f'邮箱 {_mask_email(email)} 一小时内发送计数 {recent + 1}/{hourly_limit}',
+            used=recent + 1,
+            limit=hourly_limit,
+            constraints=[f'用途 {purpose}', '窗口：滚动 1 小时'],
+            action_type='auth.send_email_code',
         )
 
         masked = f"{email[:2]}***{email[-6:]}" if len(email) > 8 else email
@@ -1516,11 +1811,17 @@ class RegisterEnterpriseView(generics.GenericAPIView):
             return Response({'error': conflict}, status=status.HTTP_400_BAD_REQUEST)
 
         uscc = d['uscc'].upper()
-        if Tenant.objects.filter(uscc=uscc).exists():
+        uscc_holders = list(Tenant.objects.filter(uscc=uscc).values_list('id', 'name'))
+        if uscc_holders:
+            _record_uscc_uniqueness(
+                request, 'REJECT_DUPLICATE_USCC', uscc=uscc, holders=uscc_holders,
+                rejected_reason='该统一社会信用代码已注册',
+            )
             return Response(
                 {'error': '该统一社会信用代码已注册'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        _record_uscc_uniqueness(request, 'ALLOW', uscc=uscc, holders=uscc_holders)
 
         user = User.objects.create_user(
             username=identifier,
@@ -1797,6 +2098,15 @@ class WeChatOAuthCallbackView(generics.GenericAPIView):
         openid = token_info.get('openid', '')
         unionid = token_info.get('unionid', '')
 
+        # 候选池：带这个 unionid 或 openid 的档案。
+        # 判定问的是「这个微信身份对应哪个账号」—— 匹配不到就去绑定/注册，
+        # 不自动开户（自动开户 = 谁都能凭空开出一个账号）。
+        candidate_profiles = list(
+            AccountProfile.objects.filter(
+                Q(wechat_unionid=unionid) | Q(wechat_openid=openid)
+            ).select_related('user')
+        ) if (unionid or openid) else []
+
         profile = AccountProfile.objects.filter(
             Q(wechat_unionid=unionid) if unionid else Q(wechat_openid=openid)
         ).filter(
@@ -1804,12 +2114,22 @@ class WeChatOAuthCallbackView(generics.GenericAPIView):
         ).first() if (unionid or openid) else None
 
         if profile is None:
+            self._record_wechat_identity(
+                request, 'NO_MATCH', candidate_profiles, chosen=None,
+                openid=openid, unionid=unionid,
+            )
             params = urlencode({
                 'wechat_openid': openid,
                 'wechat_unionid': unionid or '',
                 'next': redirect,
             })
             return HttpResponseRedirect(f"/login?from=wechat&{params}")
+
+        matched_by = 'unionid' if (unionid and profile.wechat_unionid == unionid) else 'openid'
+        self._record_wechat_identity(
+            request, f'RESOLVED_BY_{matched_by.upper()}', candidate_profiles,
+            chosen=profile, openid=openid, unionid=unionid,
+        )
 
         user = profile.user
         from .jwt import issue_token_pair
@@ -1818,3 +2138,55 @@ class WeChatOAuthCallbackView(generics.GenericAPIView):
         # 把 token 放到 URL fragment,前端用 useEffect 读取后调 useAuthStore().login()
         fragment = urlencode({'access': access, 'refresh': refresh or ''})
         return HttpResponseRedirect(f"{redirect}#{fragment}")
+
+    def _record_wechat_identity(
+        self, request, branch, candidate_profiles, *, chosen=None, openid='', unionid='',
+    ):
+        """微信身份解析判定的留痕。
+
+        候选池是「带着这个 unionid 或 openid 的账号档案」——
+        同一个微信身份理论上能撞上多个档案，取哪一个是被显式权衡掉的。
+        """
+        from audit.judgement import candidate, record_decision, tradeoff
+
+        candidates = [
+            candidate(
+                p.pk, f'账号档案 #{p.pk}',
+                selected=(chosen is not None and p.pk == chosen.pk),
+                attributes={'user_id': p.user_id},
+            )
+            for p in candidate_profiles
+        ]
+        tradeoffs = []
+        if chosen is not None and len(candidate_profiles) > 1:
+            tradeoffs.append(tradeoff(
+                dimension='identity_match',
+                preferred=f'账号档案 #{chosen.pk}',
+                rejected=[
+                    f'账号档案 #{p.pk}' for p in candidate_profiles if p.pk != chosen.pk
+                ],
+                rationale='同一微信身份命中多条档案时取 id 最小的一条（Django first() 的确定性顺序）',
+            ))
+
+        record_decision(
+            point='wechat_identity_resolution',
+            branch=branch,
+            subject_type='wechat_identity',
+            subject_id=f"openid:{openid}" if openid else 'wechat_identity',
+            action_ref='wechat:oauth_callback',
+            action_type='auth.wechat_callback',
+            summary=(
+                f'微信身份解析：{branch}'
+                + (f'，落到账号 #{chosen.user_id}' if chosen is not None else '，未匹配到账号')
+            ),
+            rejected_reason=None if chosen is not None else '没有账号带着这个微信标识',
+            candidates=candidates,
+            tradeoffs=tradeoffs,
+            constraints=[
+                '匹配顺序：优先 unionid，其次 openid',
+                '匹配不到 → 去绑定/注册，不自动开户',
+                f'候选池大小 {len(candidate_profiles)}',
+            ],
+            principal_type='service',
+            principal_id='account.wechat_oauth',
+        )

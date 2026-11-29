@@ -236,7 +236,62 @@ def get_membership_product_scopes(membership):
     # 走同一个函数，两边不会报出两个不同的答案。
     from fipai.products import resolve_product_access
 
-    return resolve_product_access(subscribed_products, membership.product_permissions)
+    scopes = resolve_product_access(subscribed_products, membership.product_permissions)
+    _record_product_access(membership, subscribed_products, scopes)
+    return scopes
+
+
+def _record_product_access(membership, subscribed_products, scopes):
+    """产品可见性判定的留痕。
+
+    只在**签令牌**这条路径上落痕 —— 界面那份「这个成员能用哪些产品」
+    是同一个函数算出来的展示值，不是又一次授权判定；成员列表一次要算几十个人，
+    在那儿落痕会把表撑成流水账。
+    """
+    from audit.judgement import candidate, record_decision, tradeoff
+    from fipai.products import inherits_all_products
+
+    inherits = inherits_all_products(membership.product_permissions)
+    granted = set(scopes)
+    candidates = [
+        candidate(product, product, selected=(product in granted))
+        for product in sorted(subscribed_products)
+    ]
+    if inherits:
+        tradeoffs = [tradeoff(
+            dimension='permission_mode',
+            preferred='继承公司全部产品',
+            rejected=[],
+            rationale='授权映射为空 = 跟随公司已开通的全部产品',
+        )]
+    else:
+        tradeoffs = [tradeoff(
+            dimension='permission_mode',
+            preferred=(
+                '白名单授予：' + '、'.join(sorted(granted)) if granted else '白名单但一个产品都没给'
+            ),
+            rejected=[p for p in sorted(subscribed_products) if p not in granted],
+            rationale='非空授权映射 = 严格白名单，未点名或 access=false 的产品不给',
+        )]
+
+    record_decision(
+        point='product_access_resolution',
+        branch='ALLOW_INHERIT_ALL' if inherits else 'ALLOW_WHITELIST',
+        subject_type='team_member',
+        subject_id=membership.pk,
+        tenant=getattr(membership, 'tenant', None),
+        action_ref=f'team_member:{membership.pk}',
+        action_type='jwt.product_scopes',
+        summary=f'成员 {membership.user_id} 可用产品：{("、".join(scopes) or "（无）")}',
+        candidates=candidates,
+        tradeoffs=tradeoffs,
+        constraints=[
+            f'公司已开通产品 {sorted(subscribed_products)}',
+            f'成员授权映射 {membership.product_permissions}',
+        ],
+        principal_type='user',
+        principal_id=membership.user_id,
+    )
 
 
 def build_tenant_claims(user, tenant_id=None):

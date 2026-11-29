@@ -2,6 +2,7 @@
 Payments Serializers
 """
 from rest_framework import serializers
+from fipai.tenancy import workspace_q
 from .models import PaymentTransaction, RefundRequest
 
 
@@ -53,9 +54,21 @@ class RefundRequestCreateSerializer(serializers.Serializer):
         except PaymentTransaction.DoesNotExist:
             raise serializers.ValidationError('支付交易不存在')
 
+        request = self.context['request']
+
         # 检查是否是自己的交易
-        if transaction.user_id != self.context['request'].user.id:
+        if transaction.user_id != request.user.id:
             raise serializers.ValidationError('无权申请此交易的退款')
+
+        # 这笔交易必须落在**当前工作空间**里（或还没绑工作空间）。
+        # 「是自己的」不等于「是当前这家公司的」：人在 B 公司时，
+        # 可以对 A 公司的订单发起退款 —— 运营收到的退款单指向的是
+        # A 公司的订阅，而用户人在 B 公司。退款是动钱的动作，
+        # 落点必须跟当前上下文一致。
+        if not PaymentTransaction.objects.filter(
+            id=transaction.pk,
+        ).filter(workspace_q(request, request.user, related_prefix='subscription__')).exists():
+            raise serializers.ValidationError('该交易不属于当前工作空间')
 
         # 检查交易状态
         if transaction.status != 'paid':

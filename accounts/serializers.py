@@ -59,9 +59,11 @@ class UserSerializer(serializers.ModelSerializer):
         前端拿到的 tenant_id 必须和它一致，否则显示的租户与实际权限错位。
         没有请求上下文时退回最早的可用成员关系（按成员关系 id 排序 = 加入顺序），
         不再让数据库返回顺序决定结果。
+
+        判定本身在 ``fipai/tenancy.py::current_workspace_membership`` ——
+        订阅收窄用的是同一个口径，两边不能各写各的。
         """
-        from teams.models import TeamMember
-        from tenants.eligibility import eligible_tenant_filters
+        from fipai.tenancy import current_workspace_membership
 
         cached = getattr(self, '_membership_cache', None)
         if cached is None:
@@ -72,18 +74,7 @@ class UserSerializer(serializers.ModelSerializer):
             return cached[key]
 
         request = self.context.get('request')
-        token = getattr(request, 'auth', None) if request is not None else None
-        token_tenant_id = token.get('tenant_id') if hasattr(token, 'get') else None
-
-        memberships = TeamMember.objects.filter(
-            user=obj, status='active'
-        ).select_related('tenant')
-        if token_tenant_id not in (None, ''):
-            memberships = memberships.filter(tenant_id=token_tenant_id)
-
-        membership = memberships.filter(
-            **eligible_tenant_filters()
-        ).order_by('id').first()
+        membership = current_workspace_membership(request, obj)
         cached[key] = membership
         return membership
 
@@ -103,7 +94,12 @@ class UserSerializer(serializers.ModelSerializer):
         只列**还生效**的订阅。过期订阅的 status 永远不会变成 'expired'
         （全项目没有代码改它），只按 status 过滤会把过期的那条一起列出来，
         响应里 status='active' 而 is_active=False，自相矛盾。
+
+        并且只列**当前工作空间**的订阅：同一个响应里 tenant_id 说「你在 B 公司」，
+        订阅列表里却混着 A 公司的产品，界面会照着列表显示别家的公司买了什么。
+        还没绑工作空间的那笔算当前工作空间的（开通时会按请求里的租户上下文绑上来）。
         """
+        from django.db.models import Q
         from django.utils import timezone
 
         from subscriptions.models import Subscription
@@ -111,6 +107,11 @@ class UserSerializer(serializers.ModelSerializer):
         subs = Subscription.objects.filter(
             user=obj, status='active', end_date__gt=timezone.now(),
         )
+        membership = self._primary_membership(obj)
+        if membership is not None:
+            subs = subs.filter(
+                Q(tenant_id=membership.tenant_id) | Q(tenant__isnull=True)
+            )
         return SubscriptionSerializer(subs, many=True).data
 
     def get_display_name(self, obj):

@@ -157,12 +157,15 @@ def handover_tenant_ownership(user):
             .select_related('user')
             .order_by('id')
         )
+        pool = list(candidates)
         successor = None
         for wanted_role in ('owner', 'admin', None):
-            pool = candidates.filter(role=wanted_role) if wanted_role else candidates
-            successor = pool.first()
-            if successor is not None:
+            tier = [m for m in pool if m.role == wanted_role] if wanted_role else pool
+            if tier:
+                successor = tier[0]
                 break
+
+        _record_handover_judgement(tenant, pool, successor)
 
         if successor is None:
             # 一个人都不剩的租户：停用它，别让它继续接新订阅。
@@ -180,3 +183,81 @@ def handover_tenant_ownership(user):
         handed_over.append((tenant, successor.user))
 
     return handed_over
+
+
+#: 候选池最多列多少个。租户成员可以有几百个，全列进去会把一行 JSON 撑到很大；
+#: 超出就在 constraints 里说清楚少了多少 —— 截断了不说是留了个半截的候选池。
+_HANDOVER_CANDIDATE_LIMIT = 50
+
+
+def _record_handover_judgement(tenant, pool, successor) -> None:
+    """交接判定的留痕。
+
+    这是平台上**唯一一处真正的方案选择**：从候选池里挑一个人接任 owner，
+    其余的人是被这个优先级显式排除掉的 —— 所以 candidates 与 tradeoffs 都有实质内容，
+    不是硬凑的空数组。
+    """
+    from audit.judgement import candidate, record_decision, tradeoff
+
+    shown = pool[:_HANDOVER_CANDIDATE_LIMIT]
+    if successor is not None and successor not in shown:
+        shown = [successor] + pool[:_HANDOVER_CANDIDATE_LIMIT - 1]
+
+    candidates = [
+        candidate(
+            m.user_id,
+            user_display_name(m.user),
+            selected=successor is not None and m.pk == successor.pk,
+            attributes={
+                'role': m.role,
+                'member_id': m.pk,
+                'joined_at': m.joined_at.isoformat(),
+            },
+        )
+        for m in shown
+    ]
+
+    constraints = [
+        f'候选池：在职成员且不是被注销者，共 {len(pool)} 人，按成员关系 id 排序',
+        '交接顺序：在职 owner → 在职 admin → 最早加入的在职成员（成员关系 id 最小）',
+    ]
+    if len(pool) > _HANDOVER_CANDIDATE_LIMIT:
+        constraints.append(
+            f'候选池超过 {_HANDOVER_CANDIDATE_LIMIT} 人，此处只列了 {len(shown)} 个'
+        )
+
+    tradeoffs = []
+    if successor is not None and len(pool) > 1:
+        rejected = [
+            user_display_name(m.user)
+            for m in shown
+            if m.pk != successor.pk
+        ]
+        tradeoffs.append(
+            tradeoff(
+                dimension='successor_priority',
+                preferred=f'{user_display_name(successor.user)}（{successor.role}）',
+                rejected=rejected,
+                rationale='一个租户只能有一个 owner；交接顺序是 owner → admin → 最早加入',
+            )
+        )
+
+    record_decision(
+        point='tenant_owner_handover',
+        branch='HANDOVER_SUCCEEDED' if successor is not None else 'NO_SUCCESSOR_TENANT_SUSPENDED',
+        subject_type='tenant',
+        subject_id=tenant.pk,
+        tenant=tenant,
+        summary=(
+            f'租户「{tenant.name}」的 owner 交接给 {user_display_name(successor.user)}'
+            if successor is not None
+            else f'租户「{tenant.name}」没有可接任的在职成员，租户被停用'
+        ),
+        rejected_reason=None if successor is not None else '候选池为空，无人可接任 owner',
+        candidates=candidates,
+        tradeoffs=tradeoffs,
+        constraints=constraints,
+        basis_method='rule',
+        principal_type='service',
+        principal_id='account.owner_handover',
+    )

@@ -9,6 +9,7 @@
 3. 注销账号时工作空间所有权的移交
 4. 邮箱/手机号重复注册（以前是 500，或者注册成功却永远登不进去）
 5. 过期订阅不该被报成「活跃」
+6. 读出来的订阅/订单必须属于**当前工作空间**（第 10 轮补）
 """
 import uuid
 from decimal import Decimal
@@ -454,3 +455,107 @@ class ExpiredSubscriptionTests(WorkspaceTestBase):
         resp = self.client.get('/api/auth/me/', **self.auth(self.user))
         ids = {row['id'] for row in resp.data['subscriptions']}
         self.assertIn(valid.id, ids)
+
+
+class WorkspaceScopedReadTests(WorkspaceTestBase):
+    """读出来的订阅与订单必须属于**当前工作空间**。
+
+    以前这几个端点只按 user 过滤 —— 一个人在 A、B 两家公司各买了一个产品，
+    「当前订阅」会报另一个工作空间的套餐与金额（DecisionOps「设置 → 计费」的数据源），
+    账单历史里也会混进别家公司的单子。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.user = self.make_user()
+        self.tenant_a = self.make_tenant('A 公司', owner=self.user)
+        self.tenant_b = self.make_tenant('B 公司', owner=self.user)
+        self.make_member(self.tenant_a, self.user, role='owner')
+        self.make_member(self.tenant_b, self.user, role='owner')
+
+        self.plan_a = SubscriptionPlan.objects.create(
+            product='agenticorcha', tier='basic', period='monthly',
+            name='A 公司的 AgenticOrcha', price=Decimal('99.00'),
+            max_users=10, is_active=True,
+        )
+        self.plan_b = SubscriptionPlan.objects.create(
+            product='businessbuilder', tier='professional', period='monthly',
+            name='B 公司的 BusinessBuilder', price=Decimal('198.00'),
+            max_users=10, is_active=True,
+        )
+
+        # A 的到期更晚 —— 旧实现按 -end_date 取第一条，于是永远返回 A 的那条。
+        self.sub_a = self.active_subscription(self.user, self.plan_a, self.tenant_a, days=365)
+        self.sub_b = self.active_subscription(self.user, self.plan_b, self.tenant_b, days=30)
+
+    def active_subscription(self, user, plan, tenant, days=30):
+        return Subscription.objects.create(
+            user=user, plan=plan, status='active', tenant=tenant,
+            start_date=timezone.now(),
+            end_date=timezone.now() + timezone.timedelta(days=days),
+        )
+
+    def pay(self, subscription, amount=None):
+        return PaymentTransaction.objects.create(
+            subscription=subscription,
+            user=subscription.user,
+            out_trade_no=_unique('trade'),
+            amount=amount if amount is not None else subscription.plan.price,
+            gateway='alipay',
+            status='paid',
+            subject=subscription.plan.name,
+        )
+
+    def test_subscription_endpoint_reports_the_current_workspace_subscription(self):
+        resp = self.client.get(
+            '/api/auth/subscription/', **self.auth(self.user, self.tenant_b.id)
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data['plan_name'], 'B 公司的 BusinessBuilder')
+        self.assertEqual(resp.data['amount'], '198.00')
+
+    def test_subscription_endpoint_follows_the_workspace_switch(self):
+        resp = self.client.get(
+            '/api/auth/subscription/', **self.auth(self.user, self.tenant_a.id)
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data['plan_name'], 'A 公司的 AgenticOrcha')
+        self.assertEqual(resp.data['amount'], '99.00')
+
+    def test_me_endpoint_only_lists_the_current_workspace_subscriptions(self):
+        resp = self.client.get(
+            '/api/auth/me/', **self.auth(self.user, self.tenant_b.id)
+        )
+        self.assertEqual(resp.status_code, 200)
+        ids = {row['id'] for row in resp.data['subscriptions']}
+        self.assertEqual(ids, {self.sub_b.id})
+
+    def test_orders_endpoint_only_lists_the_current_workspace_orders(self):
+        order_a = self.pay(self.sub_a)
+        order_b = self.pay(self.sub_b)
+        resp = self.client.get(
+            '/api/auth/orders/', **self.auth(self.user, self.tenant_b.id)
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([row['id'] for row in resp.data], [order_b.id])
+        self.assertNotIn(order_a.id, [row['id'] for row in resp.data])
+
+    def test_unbound_subscription_counts_as_the_current_workspace(self):
+        """还没绑工作空间的那笔（付了钱没点「确认开通」）算当前工作空间的。"""
+        unbound = self.active_subscription(self.user, self.plan, None, days=10)
+        resp = self.client.get(
+            '/api/auth/me/', **self.auth(self.user, self.tenant_b.id)
+        )
+        ids = {row['id'] for row in resp.data['subscriptions']}
+        self.assertIn(unbound.id, ids)
+
+    def test_user_without_a_workspace_still_sees_their_own_subscriptions(self):
+        """没有工作空间上下文时不收窄 —— 不能因此把自己的订阅也藏起来。"""
+        loner = self.make_user()
+        solo = self.active_subscription(loner, self.plan, None, days=10)
+        resp = self.client.get('/api/auth/subscription/', **self.auth(loner))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data['status'], 'active')
+        resp = self.client.get('/api/auth/me/', **self.auth(loner))
+        ids = {row['id'] for row in resp.data['subscriptions']}
+        self.assertIn(solo.id, ids)

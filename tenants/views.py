@@ -269,7 +269,11 @@ class TenantViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             locked_tenant = lock_tenant_for_seats(tenant)
             try:
-                assert_seat_available(locked_tenant)
+                assert_seat_available(
+                    locked_tenant,
+                    requester=request.user,
+                    action_type='invitation.create',
+                )
             except SeatQuotaExceeded as exc:
                 return Response({'error': exc.message}, status=status.HTTP_400_BAD_REQUEST)
 

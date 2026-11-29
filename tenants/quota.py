@@ -105,21 +105,61 @@ def seat_usage(tenant, *, exclude_invitation=None) -> int:
     return used + pending.count()
 
 
-def assert_seat_available(tenant, *, exclude_invitation=None) -> int:
+def assert_seat_available(tenant, *, exclude_invitation=None, requester=None, action_type=None) -> int:
     """席位够不够再来一个人。不够就抛 SeatQuotaExceeded。
 
     调用方应当在同一个事务里先锁住租户行（lock_tenant_for_seats），
     否则并发加人时可能两个人都通过检查。
+
+    通过与拒绝都留一条判断痕 —— 「为什么加不了人」和「为什么加得上」
+    是同一个判定的两面，只留一半就答不全。
     """
     limit = tenant.max_users
     used = seat_usage(tenant, exclude_invitation=exclude_invitation)
-    if used + 1 > limit:
+    allowed = used + 1 <= limit
+    _record_seat_judgement(
+        tenant,
+        used=used,
+        limit=limit,
+        allowed=allowed,
+        requester=requester,
+        action_type=action_type,
+    )
+    if not allowed:
         raise SeatQuotaExceeded(
             f'工作空间席位已满（{used}/{limit}），请升级套餐或先移除成员',
             limit=limit,
             used=used,
         )
     return used
+
+
+def _record_seat_judgement(tenant, *, used, limit, allowed, requester=None, action_type=None) -> None:
+    from audit.judgement import record_decision
+
+    principal_id = getattr(requester, 'pk', None)
+    record_decision(
+        point='seat_quota_gate',
+        branch='ALLOW' if allowed else 'REJECT_SEAT_FULL',
+        subject_type='tenant',
+        subject_id=tenant.pk,
+        tenant=tenant,
+        summary=(
+            f'席位占用 {used}/{limit}，允许再加入 1 人'
+            if allowed
+            else f'席位占用 {used}/{limit}，已满，拒绝再加入 1 人'
+        ),
+        rejected_reason=None if allowed else f'席位已满（{used}/{limit}）',
+        constraints=[
+            f'已占用席位 {used}（在职成员 + 未过期待接受邀请）',
+            f'租户席位上限 {limit}',
+        ],
+        action_type=action_type,
+        basis_method='rule',
+        principal_type='user' if principal_id is not None else 'service',
+        principal_id=principal_id if principal_id is not None else 'account.seat_quota',
+        principal_display=getattr(requester, 'username', None) if principal_id is not None else None,
+    )
 
 
 def lock_tenant_for_seats(tenant):

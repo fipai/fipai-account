@@ -14,7 +14,7 @@ class AuditLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = AuditLog
         fields = [
-            'id', 'tenant', 'tenant_name', 'user', 'username',
+            'id', 'tenant', 'tenant_name', 'tenant_uuid', 'user', 'username',
             'action', 'action_display', 'resource_type', 'resource_id',
             'details', 'ip_address', 'user_agent', 'created_at',
         ]

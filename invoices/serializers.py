@@ -62,12 +62,21 @@ class InvoiceRequestCreateSerializer(serializers.Serializer):
         return value
 
     def _subscription_scope(self):
-        """当前用户可访问的订阅范围。"""
+        """这张发票能关联哪些订阅。
+
+        口径：开票租户名下的订阅（谁来提交都能开这张票 —— 公司付的钱），
+        加上「当前用户自己还没绑工作空间的那笔」（付了钱还没确认开通）。
+
+        以前是「用户自己的任意订阅 ∪ 开票租户的订阅」——
+        用户自己在**别的**工作空间买的订阅也能挂上来，
+        于是金额按别家公司的套餐算、票却开到这家公司名下，两家的账混在一张发票里。
+        """
         request = self.context.get('request')
-        scope = Q(user=request.user)
         tenant = self.context.get('tenant')
+        scope = Q()
         if tenant is not None:
             scope |= Q(tenant=tenant)
+        scope |= Q(user=request.user, tenant__isnull=True)
         return Subscription.objects.filter(scope)
 
     def validate(self, attrs):

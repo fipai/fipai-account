@@ -13,7 +13,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from accounts.authentication import CookieOrHeaderJWTAuthentication
 from accounts.models import user_display_name
 from audit.utils import record as record_audit
-from fipai.products import normalize_product_permissions
+from fipai.products import PRODUCT_KEYS, normalize_product_permissions
 from tenants.eligibility import eligible_tenant_filters, is_tenant_eligible
 from tenants.quota import (
     SeatQuotaExceeded,
@@ -148,7 +148,11 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             locked_tenant = lock_tenant_for_seats(requester_membership.tenant)
             try:
-                assert_seat_available(locked_tenant)
+                assert_seat_available(
+                    locked_tenant,
+                    requester=request.user,
+                    action_type='team_member.create',
+                )
             except SeatQuotaExceeded as exc:
                 return Response({'error': exc.message}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -180,12 +184,21 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
         visible_member = self.get_object()
         new_role = request.data.get('role')
         if new_role not in self.role_rank:
+            self._record_role_decision(
+                request, visible_member, new_role, 'REJECT_INVALID_ROLE',
+                rejected_reason='无效角色', requester_role='未校验（角色非法）',
+            )
             return Response({'error': '无效角色'}, status=status.HTTP_400_BAD_REQUEST)
 
         with transaction.atomic():
             member = TeamMember.objects.select_for_update().get(pk=visible_member.pk)
             requester_membership = self._requester_membership(request, member.tenant_id)
             if not self._has_management_access(request, requester_membership):
+                self._record_role_decision(
+                    request, member, new_role, 'REJECT_NO_PERMISSION',
+                    rejected_reason='无权限修改角色',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '无权限修改角色'}, status=status.HTTP_403_FORBIDDEN)
 
             if (
@@ -193,12 +206,22 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
                 and requester_membership.role == 'admin'
                 and member.role == 'owner'
             ):
+                self._record_role_decision(
+                    request, member, new_role, 'REJECT_ADMIN_MODIFIES_OWNER',
+                    rejected_reason='管理员不能修改所有者',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '管理员不能修改所有者'}, status=status.HTTP_403_FORBIDDEN)
 
             if (
                 member.user_id == request.user.id
                 and self.role_rank[new_role] > self.role_rank[member.role]
             ):
+                self._record_role_decision(
+                    request, member, new_role, 'REJECT_SELF_PROMOTION',
+                    rejected_reason='无法自我提升权限',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '无法自我提升权限'}, status=status.HTTP_403_FORBIDDEN)
 
             if (
@@ -206,6 +229,11 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
                 and requester_membership.role == 'admin'
                 and new_role == 'owner'
             ):
+                self._record_role_decision(
+                    request, member, new_role, 'REJECT_ADMIN_GRANTS_OWNER',
+                    rejected_reason='管理员不能授予所有者角色',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '管理员不能授予所有者角色'}, status=status.HTTP_403_FORBIDDEN)
 
             if member.role == 'owner' and new_role != 'owner' and member.status == 'active':
@@ -215,12 +243,81 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
                     status='active',
                 ).count()
                 if active_owner_count <= 1:
+                    self._record_role_decision(
+                        request, member, new_role, 'REJECT_LAST_OWNER',
+                        rejected_reason='至少需要保留一个所有者',
+                        requester_role=self._requester_role_label(request, requester_membership),
+                    )
                     return Response({'error': '至少需要保留一个所有者'}, status=status.HTTP_400_BAD_REQUEST)
 
+            previous_role = member.role
             member.role = new_role
             member.save(update_fields=['role'])
 
+            self._record_role_decision(
+                request, member, new_role, 'ALLOW',
+                previous_role=previous_role,
+                requester_role=self._requester_role_label(request, requester_membership),
+            )
+
         return Response(TeamMemberSerializer(member).data)
+
+    def _record_role_decision(
+        self, request, member, new_role, branch, *, rejected_reason=None,
+        previous_role=None, requester_role='未知',
+    ):
+        """角色变更判定的留痕。
+
+        候选池是四个角色 —— 一个成员只能占一个角色，改完以后其余三个
+        对这个成员就都被排除了，所以「被排除的角色」是实质内容，不是凑数。
+        """
+        from audit.judgement import candidate, record_decision, tradeoff
+
+        selected = new_role if branch == 'ALLOW' else None
+        candidates = [
+            candidate(role, role, selected=(role == selected))
+            for role in self.role_rank
+        ]
+        tradeoffs = []
+        if selected is not None:
+            tradeoffs.append(tradeoff(
+                dimension='target_role',
+                preferred=selected,
+                rejected=[role for role in self.role_rank if role != selected],
+                rationale='一个成员只能有一个角色；本次把目标角色定为该角色，其余角色对这个成员被排除',
+            ))
+
+        record_decision(
+            point='member_role_update',
+            branch=branch,
+            subject_type='team_member',
+            subject_id=member.pk,
+            tenant=getattr(member, 'tenant', None),
+            action_ref=f'team_member:{member.pk}',
+            action_type='team_member.update_role',
+            summary=(
+                f'成员 {member.user_id} 的角色从 {previous_role or member.role} 改为 {selected}'
+                if selected is not None
+                else f'成员 {member.user_id} 的角色不能改为 {new_role}：{rejected_reason}'
+            ),
+            rejected_reason=rejected_reason,
+            candidates=candidates,
+            tradeoffs=tradeoffs,
+            constraints=[
+                f'请求者角色 {requester_role}',
+                f'目标成员当前角色 {member.role}',
+                f'角色等级 {self.role_rank}',
+            ],
+            principal_user=request.user,
+        )
+
+    def _requester_role_label(self, request, requester_membership):
+        """请求者在目标租户里的角色（不是管理员就如实说不是管理员）。"""
+        if self._is_platform_admin(request.user):
+            return '平台管理员'
+        if requester_membership is None:
+            return '非在职管理员'
+        return requester_membership.role
 
     @action(detail=True, methods=['put'])
     def update_permissions(self, request, pk=None):
@@ -231,24 +328,50 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
             member = TeamMember.objects.select_for_update().get(pk=visible_member.pk)
             requester_membership = self._requester_membership(request, member.tenant_id)
             if not self._has_management_access(request, requester_membership):
+                self._record_permission_decision(
+                    request, member, {}, 'REJECT_NO_PERMISSION',
+                    rejected_reason='无权限修改权限',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '无权限修改权限'}, status=status.HTTP_403_FORBIDDEN)
             if (
                 requester_membership is not None
                 and requester_membership.role == 'admin'
                 and member.role == 'owner'
             ):
+                self._record_permission_decision(
+                    request, member, {}, 'REJECT_ADMIN_MODIFIES_OWNER',
+                    rejected_reason='管理员不能修改所有者权限',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '管理员不能修改所有者权限'}, status=status.HTTP_403_FORBIDDEN)
             if member.user_id == request.user.id:
+                self._record_permission_decision(
+                    request, member, {}, 'REJECT_SELF_MODIFICATION',
+                    rejected_reason='无法修改自己的产品权限',
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': '无法修改自己的产品权限'}, status=status.HTTP_403_FORBIDDEN)
 
             product_permissions, permission_error = normalize_product_permissions(
                 request.data.get('product_permissions')
             )
             if permission_error:
+                self._record_permission_decision(
+                    request, member, {}, 'REJECT_INVALID_PERMISSIONS',
+                    rejected_reason=permission_error,
+                    requester_role=self._requester_role_label(request, requester_membership),
+                )
                 return Response({'error': permission_error}, status=status.HTTP_400_BAD_REQUEST)
             before = member.product_permissions
             member.product_permissions = product_permissions
             member.save(update_fields=['product_permissions'])
+
+            self._record_permission_decision(
+                request, member, product_permissions, 'ALLOW',
+                before=before,
+                requester_role=self._requester_role_label(request, requester_membership),
+            )
 
         # 改权限是实打实的授权变更，必须留痕 —— 原来这个 action 什么都不写。
         record_audit(
@@ -264,6 +387,74 @@ class TeamMemberViewSet(viewsets.ModelViewSet):
             },
         )
         return Response(TeamMemberSerializer(member).data)
+
+    def _record_permission_decision(
+        self, request, member, product_permissions, branch, *, rejected_reason=None,
+        before=None, requester_role='未知',
+    ):
+        """产品授权判定的留痕。
+
+        这是**人工判定**：管理员显式授权，依据就是这次授权本身，
+        没有规则指纹可指 —— ``basis.rule_ref`` 留 null（键在，值为空）。
+
+        候选池是四个已知产品，被显式授予的是被选中的那些；
+        继承模式（授权为空）下没有显式授予任何产品，选中集合为空。
+        """
+        from audit.judgement import candidate, record_decision, tradeoff
+
+        granted = [
+            product for product in PRODUCT_KEYS
+            if isinstance(product_permissions.get(product), dict)
+            and product_permissions[product].get('access') is True
+        ]
+        inherits = not product_permissions
+
+        candidates = [
+            candidate(product, product, selected=(product in granted))
+            for product in PRODUCT_KEYS
+        ]
+        tradeoffs = []
+        if branch == 'ALLOW':
+            if inherits:
+                tradeoffs.append(tradeoff(
+                    dimension='permission_mode',
+                    preferred='继承公司全部产品',
+                    rejected=[],
+                    rationale='授权映射为空 = 跟随公司已开通的全部产品，不逐个点名',
+                ))
+            else:
+                tradeoffs.append(tradeoff(
+                    dimension='permission_mode',
+                    preferred=('白名单授予：' + '、'.join(granted) if granted else '白名单但一个产品都没给'),
+                    rejected=[p for p in PRODUCT_KEYS if p not in granted],
+                    rationale='非空授权映射 = 严格白名单，未点名或 access=false 的产品一律不给',
+                ))
+
+        record_decision(
+            point='member_product_permission_update',
+            branch=branch,
+            subject_type='team_member',
+            subject_id=member.pk,
+            tenant=getattr(member, 'tenant', None),
+            action_ref=f'team_member:{member.pk}',
+            action_type='team_member.update_permissions',
+            summary=(
+                f'成员 {member.user_id} 的产品授权改为 '
+                f'{"继承公司全部产品" if inherits else "白名单：" + ("、".join(granted) or "（无）")}'
+                if branch == 'ALLOW'
+                else f'成员 {member.user_id} 的产品授权不能修改：{rejected_reason}'
+            ),
+            rejected_reason=rejected_reason,
+            candidates=candidates,
+            tradeoffs=tradeoffs,
+            constraints=[
+                f'请求者角色 {requester_role}',
+                f'改前授权 {before if before is not None else "（未读取）"}',
+                f'产品白名单 {list(PRODUCT_KEYS)}',
+            ],
+            basis_method='manual',
+            principal_user=request.user,
+        )
 
     @action(detail=True, methods=['post'])
     def remove(self, request, pk=None):
@@ -366,7 +557,11 @@ class InvitationViewSet(viewsets.ModelViewSet):
         with transaction.atomic():
             locked_tenant = lock_tenant_for_seats(membership.tenant)
             try:
-                assert_seat_available(locked_tenant)
+                assert_seat_available(
+                    locked_tenant,
+                    requester=request.user,
+                    action_type='invitation.create',
+                )
             except SeatQuotaExceeded as exc:
                 return Response({'error': exc.message}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -436,7 +631,12 @@ class InvitationViewSet(viewsets.ModelViewSet):
             # 这张邀请自己占的席不算两次。
             locked_tenant = lock_tenant_for_seats(invitation.tenant)
             try:
-                assert_seat_available(locked_tenant, exclude_invitation=invitation)
+                assert_seat_available(
+                    locked_tenant,
+                    exclude_invitation=invitation,
+                    requester=request.user,
+                    action_type='team_member.accept_invitation',
+                )
             except SeatQuotaExceeded as exc:
                 return Response({'error': exc.message}, status=status.HTTP_400_BAD_REQUEST)
 
