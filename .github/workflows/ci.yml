@@ -18,6 +18,21 @@ jobs:
       requirements: requirements.lock
       test-command: python manage.py test
       generate-jwt-keys: true
+      # ---- 列存在性实测闸门 --------------------------------------------
+      # 目录里写的列名必须在真实表上存在。schema 用**产品自己的 Django 迁移**
+      # 建出来（不是手抄的 schema —— 那样迟早跟产品漂移）。
+      # 测试用 sqlite，实测用 postgres —— 生产的形态。两个库不是一回事。
+      postgres: true
+      postgres-databases: fipai_account
+      column-gate-store: 'rds:fipai_account'
+      column-gate-kind: 'pg'
+      column-gate-target: 'postgresql://postgres:postgres@127.0.0.1:5432/fipai_account'
+      # 客户端在 postgres 容器里 —— runner 镜像不一定带 psql，容器里一定带。
+      column-gate-client: 'docker exec -i ci-postgres psql'
+      # USE_POSTGRES 覆盖 job 级 env（那里是 false —— 测试走 sqlite）。
+      column-gate-seed-command: >-
+        USE_POSTGRES=true DB_NAME=fipai_account DB_USER=postgres DB_PASSWORD=postgres
+        DB_HOST=127.0.0.1 DB_PORT=5432 python manage.py migrate --noinput
       # 测试环境**不用** HTTPS 重定向 —— Django 的 test client 走 http，
       # 开着 SECURE_SSL_REDIRECT 会把每个请求变成 301，560 个用例里 379 个
       # 直接挂在状态码断言上。其余生产设置（RS256、DEBUG=false、cookie 策略）
