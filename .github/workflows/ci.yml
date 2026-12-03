@@ -12,7 +12,10 @@ jobs:
     with:
       stack: django
       working-directory: '.'
-      requirements: requirements.txt
+      # 装**锁文件**而不是 requirements.txt —— requirements.txt 只声明直接依赖
+      # 与版本区间（`Django>=4.2,<5.0` 这类），区间会随时间解析出不同的传递
+      # 依赖，CI 今天绿明天红。requirements.lock 逐版本钉死，装它才能复现。
+      requirements: requirements.lock
       test-command: python manage.py test
       generate-jwt-keys: true
       # 测试环境**不用** HTTPS 重定向 —— Django 的 test client 走 http，
