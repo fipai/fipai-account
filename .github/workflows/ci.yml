@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    uses: fipai/fip-contracts/.github/workflows/build-test.yml@main
+    with:
+      stack: django
+      working-directory: '.'
+      requirements: requirements.txt
+      test-command: python manage.py test
+      generate-jwt-keys: true
+      # 测试环境**不用** HTTPS 重定向 —— Django 的 test client 走 http，
+      # 开着 SECURE_SSL_REDIRECT 会把每个请求变成 301，560 个用例里 379 个
+      # 直接挂在状态码断言上。其余生产设置（RS256、DEBUG=false、cookie 策略）
+      # 保持打开 —— 这样跑出来的才是生产路径。
+      env: >-
+        {
+          "DJANGO_DEBUG": "False",
+          "DJANGO_ALLOWED_HOSTS": "localhost,127.0.0.1,testserver",
+          "DJANGO_SECURE_SSL_REDIRECT": "False",
+          "JWT_ALGORITHM": "RS256",
+          "JWT_KEY_ID": "ci-key",
+          "JWT_PREVIOUS_VERIFYING_KEYS": "{}",
+          "TOTP_ENCRYPTION_KEY_ID": "ci-totp",
+          "USE_POSTGRES": "false"
+        }
