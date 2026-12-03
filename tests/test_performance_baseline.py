@@ -25,12 +25,29 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.jwt import issue_token_pair
 from subscriptions.models import Subscription, SubscriptionPlan
+
+
+def _relaxed_send_rate_limit() -> dict:
+    """放开发码的频率限制。
+
+    这组样本要连续打 100 次发码 —— 开着按来源 IP 的频率限制的话，第 4 个
+    请求就被挡掉，量到的是"早退"而不是发码路径。限流本身有专门的测试。
+    """
+    from django.conf import settings
+
+    limits = dict(getattr(settings, 'AUTH_RATE_LIMIT', {}) or {})
+    limits.update({
+        'SMS_IP_PER_MINUTE': 10000,
+        'SMS_IP_PER_HOUR': 10000,
+        'SMS_PHONE_PER_MINUTE': 10000,
+    })
+    return limits
 
 # p95/p99 要落在真正的分位上，样本数不能太少：
 # 20 个样本时最近秩 p95 = 第 19 小 = 只排除最慢 1 个；
@@ -191,6 +208,7 @@ class PerformanceBaselineTest(TestCase):
 
         self._assert_under_threshold('/api/payments/', self._measure(call))
 
+    @override_settings(AUTH_RATE_LIMIT=_relaxed_send_rate_limit())
     def test_send_code_response_time(self):
         """验证 /api/auth/send-code/ 响应时间 p95 < 500ms。
 

@@ -430,6 +430,23 @@ OAUTH2_PROVIDER = {
     'ACCESS_TOKEN_EXPIRE_SECONDS': 36000,
     'REFRESH_TOKEN_EXPIRE_SECONDS': 86400,
     'ROTATE_REFRESH_TOKEN': True,
+    # 只开放 Authorization Code（含 PKCE）+ refresh_token。
+    # django-oauth-toolkit 默认还开着 implicit 和 password —— 隐式流把令牌塞在
+    # URL 里（会进浏览器历史和 Referer），password 流等于把用户密码交给客户端，
+    # 两条都是 OAuth 2.1 点名的反模式。discovery 文档一直只声明 code +
+    # refresh_token，这里让服务端跟文档对齐。
+    'OAUTH2_GRANT_TYPES_SUPPORTED': ['authorization_code', 'refresh_token'],
+    'OAUTH2_RESPONSE_TYPES_SUPPORTED': ['code'],
+    # 客户端认证方式。'none' 只在"公开客户端 + PKCE"这一种情况下成立，
+    # 不能当成整个服务的通用声明 —— 之前文档里写死 ['none']，跟服务端实际
+    # 支持的方式对不上。
+    'OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED': [
+        'client_secret_basic', 'client_secret_post',
+    ],
+    # PKCE 只收 S256：plain 等于把 verifier 明文塞进授权请求里。
+    'COMPLIANT_BCP_RFC9700_PKCE_METHOD': True,
+    # PKCE 必须带。
+    'PKCE_REQUIRED': True,
 }
 
 AUTHENTICATION_BACKENDS = [
@@ -520,6 +537,39 @@ WECHAT_OPEN_REDIRECT_URI = os.environ.get(
 
 # 邮件验证码限速（同一邮箱每小时最多发送次数）
 EMAIL_CODE_HOURLY_LIMIT = int(os.environ.get('EMAIL_CODE_HOURLY_LIMIT', '5'))
+
+# =============================================================================
+# 认证限流
+# =============================================================================
+# 登录和验证码是最容易被脚本打的两条路：密码可以暴力试，6 位验证码可以穷举
+# （100 万组合，而它本身就是登录凭据）。这里每个数字的含义都是
+# "失败/发送多少次之后，封多久"。
+#
+# 账号维度和 IP 维度**同时**限：只按账号限，换个账号就能无限试；只按 IP 限，
+# 一个 NAT 出口的公司用户会被连坐。
+AUTH_RATE_LIMIT = {
+    # 密码登录 —— 账号维度
+    'PASSWORD_ACCOUNT_FAILURES': 5,
+    'PASSWORD_ACCOUNT_WINDOW_SECONDS': 15 * 60,
+    'PASSWORD_ACCOUNT_BLOCK_SECONDS': 15 * 60,
+    # 密码登录 —— IP 维度（账号维度限不住"换着账号试"）
+    'PASSWORD_IP_FAILURES': 20,
+    'PASSWORD_IP_WINDOW_SECONDS': 15 * 60,
+    'PASSWORD_IP_BLOCK_SECONDS': 15 * 60,
+    # 验证码 —— 单条码最多试几次；同一标识失败累计到多少就锁
+    'CODE_MAX_ATTEMPTS': 5,
+    'CODE_FAILURES': 10,
+    'CODE_WINDOW_SECONDS': 15 * 60,
+    'CODE_BLOCK_SECONDS': 15 * 60,
+    # 发短信 —— IP 维度（防止换个号群发短信轰炸）
+    'SMS_IP_PER_MINUTE': 3,
+    'SMS_IP_PER_HOUR': 10,
+    # 发短信 —— 单手机号维度（每天的额度另有 SMS_DAILY_LIMIT）
+    'SMS_PHONE_PER_MINUTE': 1,
+    # 发邮件 —— IP 维度（邮件轰炸）
+    'EMAIL_IP_PER_MINUTE': 3,
+    'EMAIL_IP_PER_HOUR': 10,
+}
 
 # =============================================================================
 # Django Admin 自定义样式

@@ -31,7 +31,29 @@ from .models import (
 from .sms import generate_code, get_sms_client, SMS_CODE_EXPIRE_MINUTES, SMS_DAILY_LIMIT
 from .authentication import CookieOrHeaderJWTAuthentication
 from .mail import is_console_email_backend
+from .code_guard import (
+    CODE_EXHAUSTED,
+    CODE_LOCKED,
+    CodeVerification,
+    verify_code,
+)
+from .rate_limit import (
+    SCOPE_EMAIL_SEND_IP_HOUR,
+    SCOPE_EMAIL_SEND_IP_MINUTE,
+    SCOPE_PASSWORD_ACCOUNT,
+    SCOPE_PASSWORD_IP,
+    SCOPE_SMS_SEND_IP_HOUR,
+    SCOPE_SMS_SEND_IP_MINUTE,
+    SCOPE_SMS_SEND_PHONE_MINUTE,
+    check,
+    limit_of,
+    record_failure,
+    reset,
+    reserve,
+    throttle_key,
+)
 from audit.utils import record as record_audit
+from fipai.net import client_ip
 from fipai.tenancy import scope_to_workspace
 from .oauth_wechat import WeChatOAuth, WeChatOAuthError
 import accounts.totp_service as totp_service
@@ -57,6 +79,117 @@ def _requires_two_factor(user) -> bool:
         return bool(user.two_factor_auth.enabled)
     except TwoFactorAuth.DoesNotExist:
         return False
+
+
+# ── 认证限流 ─────────────────────────────────────────────────────────
+#
+# 登录和验证码是整条链路上最容易被脚本打的两条路。密码可以暴力试，6 位验证码
+# 可以穷举（100 万组合，而它本身就是登录凭据）。限流维度分两组：
+#
+# - **失败计数**（密码登录、验证码校验）：错了就记一次，记够就封一段时间。
+#   账号维度和 IP 维度同时记 —— 只按账号限，换个账号就能无限试；只按 IP 限，
+#   一个 NAT 出口的公司用户会被连坐。
+# - **发送配额**（发短信、发邮件）：不看对错，只看发了多少条。防止换个号群发
+#   短信轰炸和邮件轰炸。
+
+
+def _too_many_requests(message: str, retry_after: int = 0):
+    response = Response({'error': message}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+    if retry_after:
+        response['Retry-After'] = str(int(retry_after))
+    return response
+
+
+def _password_login_keys(request, identifier: str):
+    """密码登录的两个限流键：账号维度 + IP 维度。"""
+    return (
+        throttle_key('password_account', identifier or ''),
+        throttle_key('password_ip', client_ip(request)),
+    )
+
+
+def _password_login_blocked(request, identifier: str):
+    """任一维度已被封 → 返回该维度的判定，否则 None。"""
+    account_key, ip_key = _password_login_keys(request, identifier)
+    for scope, key in (
+        (SCOPE_PASSWORD_ACCOUNT, account_key),
+        (SCOPE_PASSWORD_IP, ip_key),
+    ):
+        decision = check(scope, key)
+        if not decision.allowed:
+            return decision
+    return None
+
+
+def _record_password_failure(request, identifier: str):
+    """记一次密码失败 —— 账号维度和 IP 维度都记。
+
+    两个维度都要记，哪怕账号维度已经封了：账号被封的那一次同样是"这个 IP 在
+    试密码"的事实，漏记会让 IP 维度永远差几次才拦得住。
+    """
+    account_key, ip_key = _password_login_keys(request, identifier)
+    account = record_failure(
+        SCOPE_PASSWORD_ACCOUNT,
+        account_key,
+        limit=limit_of('PASSWORD_ACCOUNT_FAILURES', 5),
+        window_seconds=limit_of('PASSWORD_ACCOUNT_WINDOW_SECONDS', 15 * 60),
+        block_seconds=limit_of('PASSWORD_ACCOUNT_BLOCK_SECONDS', 15 * 60),
+    )
+    ip = record_failure(
+        SCOPE_PASSWORD_IP,
+        ip_key,
+        limit=limit_of('PASSWORD_IP_FAILURES', 20),
+        window_seconds=limit_of('PASSWORD_IP_WINDOW_SECONDS', 15 * 60),
+        block_seconds=limit_of('PASSWORD_IP_BLOCK_SECONDS', 15 * 60),
+    )
+    return account if not account.allowed else ip
+
+
+def _clear_password_failures(request, identifier: str) -> None:
+    """登录成功 —— 清掉失败计数，别让一次误输把用户锁在门外。"""
+    account_key, ip_key = _password_login_keys(request, identifier)
+    reset(SCOPE_PASSWORD_ACCOUNT, account_key)
+    reset(SCOPE_PASSWORD_IP, ip_key)
+
+
+def _code_error_response(verification: CodeVerification, invalid_message: str):
+    """把验证码校验结果翻译成响应。
+
+    "验证码不对"（400）和"试太多了"（429）对用户是两件完全不同的事 ——
+    混成一个 400 会让人一直重试，而重试正是我们要拦的。
+    """
+    if verification.reason == CODE_LOCKED:
+        return _too_many_requests('验证码尝试次数过多,请稍后再试', verification.retry_after)
+    if verification.reason == CODE_EXHAUSTED:
+        return _too_many_requests('验证码尝试次数过多,请重新获取验证码', 60)
+    return Response({'error': invalid_message}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _send_quota_guard(request, *, kind: str):
+    """按来源 IP 占用发送配额。返回 None 表示放行。"""
+    ip = client_ip(request)
+    if kind == 'sms':
+        scopes = (
+            (SCOPE_SMS_SEND_IP_MINUTE, limit_of('SMS_IP_PER_MINUTE', 3), 60,
+             '短信发送过于频繁,请稍后再试'),
+            (SCOPE_SMS_SEND_IP_HOUR, limit_of('SMS_IP_PER_HOUR', 10), 3600,
+             '短信发送过于频繁,请稍后再试'),
+        )
+    else:
+        scopes = (
+            (SCOPE_EMAIL_SEND_IP_MINUTE, limit_of('EMAIL_IP_PER_MINUTE', 3), 60,
+             '邮件发送过于频繁,请稍后再试'),
+            (SCOPE_EMAIL_SEND_IP_HOUR, limit_of('EMAIL_IP_PER_HOUR', 10), 3600,
+             '邮件发送过于频繁,请稍后再试'),
+        )
+
+    for scope, limit, window, message in scopes:
+        decision = reserve(
+            scope, throttle_key('ip', ip), limit=limit, window_seconds=window,
+        )
+        if not decision.allowed:
+            return _too_many_requests(message, decision.retry_after or window)
+    return None
 
 
 # ── 判断留痕的公共入口 ────────────────────────────────────────────────
@@ -399,6 +532,22 @@ class SendCodeView(generics.GenericAPIView):
                 status=status.HTTP_429_TOO_MANY_REQUESTS
             )
 
+        # 按来源 IP 占发送配额 —— 防止换个手机号群发短信（轰炸 + 短信费）。
+        # 上面的每日额度只按手机号算，换个号就绕过去了。
+        quota = _send_quota_guard(request, kind='sms')
+        if quota is not None:
+            return quota
+
+        # 单手机号每分钟的额度 —— 用户手滑连点两下不该收到两条短信。
+        phone_decision = reserve(
+            SCOPE_SMS_SEND_PHONE_MINUTE,
+            throttle_key('phone', phone),
+            limit=limit_of('SMS_PHONE_PER_MINUTE', 1),
+            window_seconds=60,
+        )
+        if not phone_decision.allowed:
+            return _too_many_requests('验证码发送过于频繁,请稍后再试', 60)
+
         # 生成验证码
         code = generate_code()
 
@@ -460,17 +609,10 @@ class RegisterPhoneView(generics.GenericAPIView):
         code = serializer.validated_data['code']
         password = serializer.validated_data['password']
 
-        # 验证验证码
-        valid_code = SMSCode.objects.filter(
-            phone=phone,
-            code=code,
-            purpose='register',
-            is_used=False,
-            expires_at__gt=timezone.now(),
-        ).order_by('-created_at').first()
-
-        if not valid_code:
-            return Response({'error': '验证码无效或已过期'}, status=status.HTTP_400_BAD_REQUEST)
+        # 验证验证码（带尝试次数记账 —— 6 位码被猜中一次就是一次登录）
+        verification = verify_code(phone, code, 'register', by_phone=True)
+        if not verification.ok:
+            return _code_error_response(verification, '验证码无效或已过期')
 
         # 检查手机号是否已注册
         if User.objects.filter(username=phone).exists():
@@ -481,10 +623,6 @@ class RegisterPhoneView(generics.GenericAPIView):
             username=phone,  # 用手机号作为 username
             password=password,
         )
-
-        # 标记验证码已使用
-        valid_code.is_used = True
-        valid_code.save()
 
         # 账号档案里也记一份手机号,后续改用其它 username 登录时短信通道仍可用
         AccountProfile.objects.get_or_create(
@@ -525,28 +663,12 @@ class LoginPhoneView(generics.GenericAPIView):
 
         access = refresh = None
         challenge_response = None
-        with transaction.atomic():
-            valid_code = (
-                SMSCode.objects.select_for_update()
-                .filter(
-                    phone=phone,
-                    code=code,
-                    purpose='login',
-                    is_used=False,
-                    expires_at__gt=timezone.now(),
-                )
-                .order_by('-created_at')
-                .first()
-            )
-            if valid_code is None:
-                return Response(
-                    {'error': '登录凭据无效'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        verification = verify_code(phone, code, 'login', by_phone=True)
+        if not verification.ok:
+            return _code_error_response(verification, '登录凭据无效')
 
+        with transaction.atomic():
             # A valid one-time SMS is consumed even if the account is unavailable.
-            valid_code.is_used = True
-            valid_code.save(update_fields=['is_used'])
             user = _find_user_by_phone(phone)
             if user is None:
                 return Response(
@@ -641,6 +763,12 @@ class LoginView(generics.GenericAPIView):
 
         identifier = request.data.get('username')
         password = request.data.get('password')
+
+        # 限流：账号维度和 IP 维度，任一被封就拒。
+        blocked = _password_login_blocked(request, identifier or '')
+        if blocked is not None:
+            return _too_many_requests('登录尝试过于频繁,请稍后再试', blocked.retry_after)
+
         user = None
         if identifier and password:
             user = authenticate(request=request, username=identifier, password=password)
@@ -654,6 +782,7 @@ class LoginView(generics.GenericAPIView):
                         password=password,
                     )
         if user is None or not user.is_active:
+            _record_password_failure(request, identifier or '')
             return Response(
                 {'error': '登录凭据无效'},
                 status=status.HTTP_401_UNAUTHORIZED,
@@ -664,6 +793,7 @@ class LoginView(generics.GenericAPIView):
 
         from .jwt import issue_token_pair
         access, refresh = issue_token_pair(user)
+        _clear_password_failures(request, identifier or '')
         record_audit(
             'login',
             request,
@@ -1560,16 +1690,17 @@ def _resolve_register_identifier(phone: str, email: str) -> str:
     return email.lower()
 
 
-def _consume_sms_code(identifier_value: str, code: str, purpose: str, *, by_phone: bool):
-    """原子取一条未用且未过期的验证码并标记已用。"""
-    lookup = {'phone': identifier_value} if by_phone else {'email': identifier_value.lower()}
-    lookup.update(code=code, purpose=purpose, is_used=False, expires_at__gt=timezone.now())
-    return (
-        SMSCode.objects.select_for_update()
-        .filter(**lookup)
-        .order_by('-created_at')
-        .first()
-    )
+def _require_code(identifier_value: str, code: str, purpose: str, *, by_phone: bool):
+    """校验验证码；失败时给出拒绝响应，通过返回 None。
+
+    验证码不对（400）和试太多了（429）是两件不同的事，提示必须分开 ——
+    混成一个 400 会让用户一直重试，而重试正是要拦的。
+    """
+    verification = verify_code(identifier_value, code, purpose, by_phone=by_phone)
+    if not verification.ok:
+        message = '验证码无效或已过期' if purpose == 'register' else '登录凭据无效'
+        return _code_error_response(verification, message)
+    return None
 
 
 def _build_personal_tenant(user, display_name: str) -> Tenant:
@@ -1627,6 +1758,12 @@ class SendEmailCodeView(generics.GenericAPIView):
                 {'error': f'发送过于频繁,请 {60} 分钟后再试'},
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
+
+        # 按来源 IP 占发送配额 —— 上面的额度只按邮箱算，换个邮箱就能群发
+        # （邮件轰炸 + 落到别人邮箱里的验证码）。
+        quota = _send_quota_guard(request, kind='email')
+        if quota is not None:
+            return quota
 
         code = generate_code()
         sms_code = SMSCode.objects.create(
@@ -1703,14 +1840,11 @@ class RegisterPersonalView(generics.GenericAPIView):
         identifier = _resolve_register_identifier(phone, email)
         by_phone = bool(phone)
 
-        valid_code = _consume_sms_code(
+        rejected = _require_code(
             phone or email, d['code'], purpose='register', by_phone=by_phone,
         )
-        if valid_code is None:
-            return Response(
-                {'error': '验证码无效或已过期'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        if rejected is not None:
+            return rejected
 
         if User.objects.filter(username=identifier).exists():
             return Response(
@@ -1730,9 +1864,6 @@ class RegisterPersonalView(generics.GenericAPIView):
             password=d['password'],
             first_name=d['name'][:30],
         )
-
-        valid_code.is_used = True
-        valid_code.save(update_fields=['is_used'])
 
         AccountProfile.objects.create(
             user=user,
@@ -1789,14 +1920,11 @@ class RegisterEnterpriseView(generics.GenericAPIView):
         identifier = _resolve_register_identifier(phone, email)
         by_phone = bool(phone)
 
-        valid_code = _consume_sms_code(
+        rejected = _require_code(
             phone or email, d['code'], purpose='register', by_phone=by_phone,
         )
-        if valid_code is None:
-            return Response(
-                {'error': '验证码无效或已过期'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        if rejected is not None:
+            return rejected
 
         if User.objects.filter(username=identifier).exists():
             return Response(
@@ -1829,9 +1957,6 @@ class RegisterEnterpriseView(generics.GenericAPIView):
             password=d['password'],
             first_name=d['name'][:30],
         )
-
-        valid_code.is_used = True
-        valid_code.save(update_fields=['is_used'])
 
         AccountProfile.objects.create(
             user=user,
@@ -1905,14 +2030,11 @@ class RegisterJoinView(generics.GenericAPIView):
         identifier = _resolve_register_identifier(phone, email)
         by_phone = bool(phone)
 
-        valid_code = _consume_sms_code(
+        rejected = _require_code(
             phone or email, d['code'], purpose='register', by_phone=by_phone,
         )
-        if valid_code is None:
-            return Response(
-                {'error': '验证码无效或已过期'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        if rejected is not None:
+            return rejected
 
         if User.objects.filter(username=identifier).exists():
             return Response(
@@ -1949,9 +2071,6 @@ class RegisterJoinView(generics.GenericAPIView):
             password=d['password'],
             first_name=d['name'][:30],
         )
-
-        valid_code.is_used = True
-        valid_code.save(update_fields=['is_used'])
 
         AccountProfile.objects.create(
             user=user,
@@ -2009,6 +2128,10 @@ class LoginEmailView(generics.GenericAPIView):
         email = serializer.validated_data['email'].strip().lower()
         password = serializer.validated_data['password']
 
+        blocked = _password_login_blocked(request, email)
+        if blocked is not None:
+            return _too_many_requests('登录尝试过于频繁,请稍后再试', blocked.retry_after)
+
         # 用户可以用 email 或 username(手机号)登录
         user = (
             User.objects.filter(email__iexact=email)
@@ -2017,6 +2140,7 @@ class LoginEmailView(generics.GenericAPIView):
         )
 
         if user is None or not user.check_password(password):
+            _record_password_failure(request, email)
             return Response(
                 {'error': '邮箱或密码错误'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -2034,6 +2158,7 @@ class LoginEmailView(generics.GenericAPIView):
         from .jwt import issue_token_pair
 
         access, refresh = issue_token_pair(user)
+        _clear_password_failures(request, email)
         record_audit(
             'login',
             request,

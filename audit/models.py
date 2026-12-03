@@ -6,6 +6,8 @@ import uuid
 from django.db import models
 from django.conf import settings
 
+from fipai.net import client_ip
+
 
 class AuditLog(models.Model):
     """审计日志"""
@@ -114,13 +116,17 @@ class AuditLog(models.Model):
 
     @staticmethod
     def _get_client_ip(request):
-        """从请求中获取客户端 IP"""
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            ip = x_forwarded_for.split(',')[0].strip()
-        else:
-            ip = request.META.get('REMOTE_ADDR')
-        return ip
+        """从请求中获取客户端 IP。
+
+        统一走 ``fipai.net.client_ip`` —— 原来这里读的是 X-Forwarded-For 的
+        **第一段**，而 nginx 的 ``$proxy_add_x_forwarded_for`` 是追加式的，
+        第一段是客户端自己塞的，可以伪造。审计日志里的 IP 如果能被伪造，
+        这条日志就失去证据价值。
+        """
+        ip = client_ip(request)
+        # ``ip_address`` 是 GenericIPAddressField —— 塞 'unknown' 进去是脏数据，
+        # 拿不到就留空。
+        return None if ip == 'unknown' else ip
 
 
 class Judgement(models.Model):

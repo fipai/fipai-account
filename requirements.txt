@@ -13,6 +13,9 @@ reportlab>=4.0
 cryptography==42.0.8
 python-alipay-sdk==3.4.0
 wechatpayv3==2.0.3
+# 微信 OAuth 登录调开放平台接口用（accounts/oauth_wechat.py）——漏了这一条，
+# 全新部署在 import accounts.views 时就直接 ImportError，服务起不来。
+requests>=2.31
 # 阿里云短信(新版 Tea SDK,老 aliyunsdksms 不支持 Python 3.11+)
 alibabacloud_dysmsapi20170525>=2.0
 alibabacloud_tea_openapi>=0.3

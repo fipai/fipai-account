@@ -28,6 +28,38 @@ def user_display_name(user):
     )
 
 
+class AuthThrottle(models.Model):
+    """认证限流计数 —— 失败尝试的事实来源。
+
+    **为什么落库而不是放 cache**：gunicorn 多 worker 下 Django 默认的
+    LocMemCache 每个进程一份，攻击者轮着打就能把每个进程的额度各用一遍，
+    等于把限流上限乘以了 worker 数。DB 是唯一跨 worker 共享的地方。
+
+    **计数口径**：`failures` 是当前窗口内的失败次数，`window_started_at`
+    是窗口起点；窗口过了自动从 0 重新数。`blocked_until` 是封禁到期时刻 ——
+    封禁在"第 N 次失败"那一刻就写好了，不是在检查时临时算出来的，
+    所以封禁期间每次检查都只是一次读。
+    """
+
+    scope = models.CharField('限流维度', max_length=48)
+    key = models.CharField('限流键', max_length=64)
+    failures = models.PositiveIntegerField('失败次数', default=0)
+    window_started_at = models.DateTimeField('窗口起点')
+    blocked_until = models.DateTimeField('封禁到期', null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'accounts_auth_throttle'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['scope', 'key'], name='uniq_accounts_auth_throttle_scope_key',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.scope}:{self.key} ({self.failures})'
+
+
 class TwoFactorAuth(models.Model):
     """二次认证配置"""
 
@@ -131,6 +163,7 @@ class SMSCode(models.Model):
     code = models.CharField('验证码', max_length=6)
     purpose = models.CharField('用途', max_length=20, choices=PURPOSE_CHOICES)
     is_used = models.BooleanField('已使用', default=False)
+    attempts = models.PositiveIntegerField('校验尝试次数', default=0)
     expires_at = models.DateTimeField('过期时间')
     created_at = models.DateTimeField(auto_now_add=True)
 

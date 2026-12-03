@@ -16,7 +16,7 @@
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -24,6 +24,20 @@ from accounts.models import AccountProfile, SMSCode
 from accounts.sms import SMS_DAILY_LIMIT
 
 User = get_user_model()
+
+
+def _rate_limit(**overrides) -> dict:
+    """在现有限流配置上改几项。
+
+    发码的"每日额度"和"发送频率"是两回事：每日额度按手机号算，发送频率按
+    来源 IP 和手机号算。要测每日额度，就得先把发送频率放开 —— 否则第二个
+    请求就被频率限流挡掉，量到的根本不是每日额度。
+    """
+    from django.conf import settings
+
+    limits = dict(getattr(settings, 'AUTH_RATE_LIMIT', {}) or {})
+    limits.update(overrides)
+    return limits
 
 
 class SendCodeContractTests(TestCase):
@@ -75,6 +89,9 @@ class SendCodeContractTests(TestCase):
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(SMSCode.objects.filter(phone=self.phone).count(), 0)
 
+    @override_settings(AUTH_RATE_LIMIT=_rate_limit(
+        SMS_IP_PER_MINUTE=1000, SMS_IP_PER_HOUR=1000, SMS_PHONE_PER_MINUTE=1000,
+    ))
     def test_daily_limit_is_enforced(self):
         """同一个手机号每天最多 SMS_DAILY_LIMIT 次"""
         with patch('accounts.views.get_sms_client') as mock_client:
