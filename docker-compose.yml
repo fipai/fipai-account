@@ -9,7 +9,7 @@
 #   JWT_* key pair, Postgres credentials, payment gateway keys (or leave
 #   ALIPAY_SANDBOX=true / WECHAT_SANDBOX=true + ALIYUN_SMS_SANDBOX=true for staging).
 #
-# Sub-domain routing (handled by host nginx — see fip_platform/DEPLOY_V1.md):
+# Sub-domain routing (handled by host nginx — see 08Contract/DEPLOY_V1.md):
 #   account.fipai.cn:443 → 127.0.0.1:8001 (this stack)
 # ============================================================================
 
