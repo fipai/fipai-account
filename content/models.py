@@ -12,6 +12,7 @@ class ProductKey(models.TextChoices):
     AGENTICORCHA = 'agenticorcha', 'AgenticOrcha'
     DECISIONOPS = 'decisionops', 'DecisionOps'
     BIZGEN = 'bizgen', 'BizGen'
+    ARKSENSE = 'arksense', 'ArkSense'
 
 
 class TimestampedContent(models.Model):
