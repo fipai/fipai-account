@@ -73,7 +73,7 @@ class TenantSerializer(serializers.ModelSerializer):
         """租户当前有效订阅覆盖的产品 key。
 
         成员靠它判断「公司已经买了这个产品，只是还没给我权限」，
-        否则页面上只会看到四个产品全锁着。
+        否则页面上只会看到产品全锁着。
         """
         subscriptions = getattr(obj, 'active_subscriptions', None)
         if subscriptions is None:
