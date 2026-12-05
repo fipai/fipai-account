@@ -28,6 +28,26 @@ def user_display_name(user):
     )
 
 
+def user_phone(user):
+    """用户的手机号，取不到返回空串。
+
+    手机号不在 auth.User 上，两种绑定方式都认：
+    1. 早期「手机号注册」把手机号直接写成 username（纯数字）；
+    2. 后来的账号档案 AccountProfile.phone。
+
+    只看 username 会把后台建的账号（username 是 admin / tester 这类标识）
+    的手机号报成用户名；只看档案会漏掉那批老账号。取不到就返回空串 ——
+    前端显示 '-'，不能因为缺档案就 500。
+    """
+    if user is None:
+        return ''
+    username = (user.username or '').strip()
+    if username.isdigit():
+        return username
+    profile = getattr(user, 'profile', None)
+    return (getattr(profile, 'phone', None) or '')
+
+
 class AuthThrottle(models.Model):
     """认证限流计数 —— 失败尝试的事实来源。
 

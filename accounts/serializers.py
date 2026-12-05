@@ -14,7 +14,7 @@ class UserSerializer(serializers.ModelSerializer):
     account_type = serializers.SerializerMethodField()
     tenant_type = serializers.SerializerMethodField()
     subscriptions = serializers.SerializerMethodField()
-    phone = serializers.CharField(source='username', read_only=True)
+    phone = serializers.SerializerMethodField()
     name = serializers.CharField(source='first_name', read_only=True)
     display_name = serializers.SerializerMethodField()
     avatar_url = serializers.SerializerMethodField()
@@ -120,6 +120,15 @@ class UserSerializer(serializers.ModelSerializer):
         if profile is None:
             return None
         return profile.display_name or None
+
+    def get_phone(self, obj):
+        """手机号走统一口径 accounts.models.user_phone。
+
+        原来写的是 source='username' —— 后台建的账号 username 是 admin / tester
+        这类标识，/me 就把用户名当手机号报出去了。口径与成员列表、邀请校验一致。
+        """
+        from accounts.models import user_phone
+        return user_phone(obj)
 
     def get_avatar_url(self, obj):
         """从 AccountProfile 拉头像 URL（Phase 9 字段）"""

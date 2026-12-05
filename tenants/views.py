@@ -14,7 +14,7 @@ from .models import Tenant, TenantOnboarding
 from .quota import SeatQuotaExceeded, assert_seat_available, lock_tenant_for_seats
 from .permissions import TenantObjectPermission
 from .serializers import TenantSerializer, TenantCreateSerializer, TenantOnboardingSerializer
-from accounts.models import user_display_name
+from accounts.models import user_display_name, user_phone
 from audit.utils import record as record_audit
 from fipai.products import (
     inherits_all_products,
@@ -29,19 +29,10 @@ from teams.services import send_invitation
 def _resolve_member_phone(user):
     """成员列表要显示手机号，但手机号不在 User 上。
 
-    账号的手机号有两种绑定方式，两边都认：
-    1. 早期「手机号注册」把手机号直接写成 username；
-    2. 后来的账号档案 AccountProfile.phone。
-
-    取不到就返回空串 —— 前端那列显示 '-'，不能因为缺档案就 500。
+    口径只有一处：``accounts.models.user_phone``。这里不再自己实现一遍 ——
+    散着写两份，迟早有一份漏掉某种绑定方式。
     """
-    if user is None:
-        return ''
-    username = (user.username or '').strip()
-    if username.isdigit():
-        return username
-    profile = getattr(user, 'profile', None)
-    return (getattr(profile, 'phone', None) or '')
+    return user_phone(user)
 
 
 class TenantViewSet(viewsets.ModelViewSet):

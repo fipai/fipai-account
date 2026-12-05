@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 
 from accounts.authentication import CookieOrHeaderJWTAuthentication
-from accounts.models import user_display_name
+from accounts.models import user_display_name, user_phone
 from audit.utils import record as record_audit
 from fipai.products import PRODUCT_KEYS, normalize_product_permissions
 from tenants.eligibility import eligible_tenant_filters, is_tenant_eligible
@@ -621,7 +621,7 @@ class InvitationViewSet(viewsets.ModelViewSet):
                 assert_invitation_joinable(
                     invitation,
                     email=request.user.email,
-                    phone=request.user.username,
+                    phone=user_phone(request.user),
                     user=request.user,
                 )
             except InvitationJoinError as exc:
