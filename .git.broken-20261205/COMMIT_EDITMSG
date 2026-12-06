@@ -1,5 +1,0 @@
-feat(content): ProductKey 增加 arksense，CMS 案例/文档可挂第五产品
-
-content/models.py 的 ProductKey 是 CMS 侧 DocItem.product 的 choices，
-CaseStudy.products 虽是 JSONField 但前台按 ProductKey 渲染，
-ArkSense 进 CMS 前台映射前必须先在 choices 里存在。

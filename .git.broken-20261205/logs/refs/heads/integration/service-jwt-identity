@@ -1,3 +1,0 @@
-0000000000000000000000000000000000000000 59f662ab907bc55afffca5e40e6613a41f1b5a27 youbaowangsheng <shellwang@qq.com> 1792592503 +0800	branch: Created from feat/auth-production-readiness-20260827
-59f662ab907bc55afffca5e40e6613a41f1b5a27 aa43a788e6db91300e89c16fed9bbc7c080e7333 youbaowangsheng <shellwang@qq.com> 1792592503 +0800	cherry-pick: feat: issue scoped service jwt principals
-aa43a788e6db91300e89c16fed9bbc7c080e7333 389e26a2780ce62fd91d160fe1044f6d27ad433d youbaowangsheng <shellwang@qq.com> 1792600792 +0800	commit: feat: add controlled service token issuance command

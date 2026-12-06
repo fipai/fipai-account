@@ -13,3 +13,6 @@ node_modules/
 # iCloud conflict placeholders (restored by sync; inert)
 Dockerfile 2
 docker-compose 2.yml
+
+# 仓库恢复过程的临时备份目录（不要进版本库）
+.git.broken-*/
