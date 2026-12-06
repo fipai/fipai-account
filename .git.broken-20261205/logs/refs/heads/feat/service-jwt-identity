@@ -1,0 +1,2 @@
+0000000000000000000000000000000000000000 59f662ab907bc55afffca5e40e6613a41f1b5a27 youbaowangsheng <shellwang@qq.com> 1792531700 +0800	branch: Created from feat/auth-production-readiness-20260827
+59f662ab907bc55afffca5e40e6613a41f1b5a27 c4a9d68e59e55da6f198b190d069a5ebd6a48590 youbaowangsheng <shellwang@qq.com> 1792531890 +0800	commit: feat: issue scoped service jwt principals

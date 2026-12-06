@@ -1,0 +1,17 @@
+0000000000000000000000000000000000000000 48730c814d63a2c9795cefe6b02875c4267f0601 youbaowangsheng <shellwang@qq.com> 1788013596 +0800	branch: Created from HEAD
+48730c814d63a2c9795cefe6b02875c4267f0601 e7ba988457a646332a6e3819101e38c5b7e593af youbaowangsheng <shellwang@qq.com> 1788013670 +0800	commit: feat: complete authentication production readiness
+e7ba988457a646332a6e3819101e38c5b7e593af 5bbfa2bd75454e7489e8d958fa6002fc5469334e youbaowangsheng <shellwang@qq.com> 1788062205 +0800	commit: security: harden account staging deployment
+5bbfa2bd75454e7489e8d958fa6002fc5469334e c1e7536dd799e8c928ce2b8a8eebadaf128537e7 fipai <sw@fip.ai> 1788280677 +0800	commit: feat(subscriptions): seed BusinessBuilder plans for Portal v1
+c1e7536dd799e8c928ce2b8a8eebadaf128537e7 c7a48da692e274ea00604352471c23277da3010a fipai <sw@fip.ai> 1788280873 +0800	commit: feat(deploy): add Aliyun ECS Dockerfile + docker-compose for v1
+c7a48da692e274ea00604352471c23277da3010a 99ad2fee06f77cd1830c228aa6b0ac2b00b2d6d5 fipai <sw@fip.ai> 1788325743 +0800	commit: fix(account): enterprise_id JWT claim + env-driven CORS + Dockerfile build
+99ad2fee06f77cd1830c228aa6b0ac2b00b2d6d5 b6c4dfc93f4443eda35686406b6dab41fe838c61 fipai <sw@fip.ai> 1789100684 +0800	commit: chore(account): untrack __pycache__ + .pyc + .env + .DS_Store
+b6c4dfc93f4443eda35686406b6dab41fe838c61 8b83507c0d1ac716ee8372395e6c400945b67d2f fipai <sw@fip.ai> 1789100700 +0800	commit: feat(account): Phase 9 个人/企业注册 + 邮箱/微信登录 + Phase 5 identity claims
+8b83507c0d1ac716ee8372395e6c400945b67d2f 5f54bf7cfc82cb975a41893afadd03f7b8ca4703 youbaowangsheng <shellwang@qq.com> 1790099658 +0800	commit: chore: harden .gitignore to whitelist .env.example
+5f54bf7cfc82cb975a41893afadd03f7b8ca4703 1894b16844031b99be6c4f155c1a5a0a758e5ebd youbaowangsheng <shellwang@qq.com> 1790117662 +0800	commit: fix(auth): harden unauthenticated admin endpoints
+1894b16844031b99be6c4f155c1a5a0a758e5ebd c9cbe437eff34a19d6b22da4fa68c11d297d1933 youbaowangsheng <shellwang@qq.com> 1791876266 +0800	commit: feat(content): add persistent website content CMS API
+c9cbe437eff34a19d6b22da4fa68c11d297d1933 c746cf39e2dcf76897ac601e266919c2998571eb youbaowangsheng <shellwang@qq.com> 1792053115 +0800	commit: feat(content): seed initial website content
+c746cf39e2dcf76897ac601e266919c2998571eb 99d04a3196ff3de89ac0b8c00a2cd246cd3b2755 fipai <sw@fip.ai> 1792054629 +0800	merge feat/cookie-refresh-contract-tests: Merge made by the 'ort' strategy.
+99d04a3196ff3de89ac0b8c00a2cd246cd3b2755 288d3bf081aafea5fa34798e89eae77ede92e1dc youbaowangsheng <shellwang@qq.com> 1792299924 +0800	commit: chore: checkpoint existing account changes
+288d3bf081aafea5fa34798e89eae77ede92e1dc bc6d098430398db118127e675a73a79797c851e7 youbaowangsheng <shellwang@qq.com> 1792300764 +0800	commit: feat: standardize request context metadata
+bc6d098430398db118127e675a73a79797c851e7 345d5cf9c9eb59545ac4008b18c9c2f1df392eb9 youbaowangsheng <shellwang@qq.com> 1792304039 +0800	commit: feat: support jwt signing key rotation window
+345d5cf9c9eb59545ac4008b18c9c2f1df392eb9 59f662ab907bc55afffca5e40e6613a41f1b5a27 youbaowangsheng <shellwang@qq.com> 1792380389 +0800	commit: auth: expose stable tenant uuid claim
