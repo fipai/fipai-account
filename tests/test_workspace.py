@@ -158,6 +158,50 @@ class TenantWorkspaceApiTests(TestCase):
         ]
         self.assertEqual(enabled_keys, ["decisionops.ops"])
 
+    def test_orcha_modules_stay_out_without_subscription(self):
+        response = self._get(self.member)
+        for key in ("agenticorcha.tasks", "agenticorcha.reviews"):
+            item = self._catalog_item(response, key)
+            self.assertFalse(item["available"], key)
+            self.assertFalse(item["enabled"], key)
+        enabled_keys = [
+            entry["key"] for group in response.data["groups"] for entry in group["items"]
+        ]
+        self.assertNotIn("agenticorcha.tasks", enabled_keys)
+
+    def test_orcha_modules_assemble_once_subscribed(self):
+        orcha_plan = SubscriptionPlan.objects.create(
+            product="agenticorcha",
+            tier="basic",
+            period="monthly",
+            name="奥察基础版",
+            price=199,
+        )
+        self._subscribe(self.tenant, orcha_plan)
+
+        response = self._get(self.member)
+        tasks = self._catalog_item(response, "agenticorcha.tasks")
+        reviews = self._catalog_item(response, "agenticorcha.reviews")
+        for item in (tasks, reviews):
+            self.assertTrue(item["available"])
+            self.assertTrue(item["enabled"])
+            self.assertEqual(item["source"], "auto")
+            self.assertTrue(item["embed_url"].startswith("https://orcha.fipai.cn"))
+            self.assertIn("embed=1", item["embed_url"])
+            self.assertNotIn("token", item["embed_url"])
+
+        # 子模块必须带自己的更长前缀，否则外壳取最长前缀时会被 /tasks 吞掉。
+        self.assertEqual(tasks["match_prefixes"], ["/tasks"])
+        self.assertEqual(reviews["match_prefixes"], ["/tasks/reviews"])
+        self.assertEqual(reviews["embed_url"], "https://orcha.fipai.cn/tasks/reviews?embed=1")
+
+        enabled_keys = [
+            entry["key"] for group in response.data["groups"] for entry in group["items"]
+        ]
+        self.assertEqual(
+            enabled_keys, ["decisionops.ops", "agenticorcha.tasks", "agenticorcha.reviews"]
+        )
+
     def test_manual_off_vetoes_and_marks_source(self):
         response = self._post(self.owner, {"modules": {"decisionops.ops": {"state": "off"}}})
         self.assertEqual(response.status_code, 200)

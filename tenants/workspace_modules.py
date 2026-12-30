@@ -41,6 +41,30 @@ MODULE_CATALOG: dict[str, dict[str, Any]] = {
         # 外壳用它把 iframe 里上报的路径映射回菜单项（高亮同步）。
         "match_prefixes": ["/ops"],
     },
+    "agenticorcha.tasks": {
+        "product_scope": "agenticorcha",
+        "group": "AgenticOrcha",
+        "label": "任务看板",
+        "icon": "checklist",
+        "path": "/tasks",
+        "base_url": "https://orcha.fipai.cn",
+        "order": 20,
+        "default_enabled": True,
+        # /tasks 下的其它页面（list / triggers / templates / :taskId）都归这个模块；
+        # /tasks/reviews 是独立模块，靠外壳「取最长前缀」才不会被这里吞掉。
+        "match_prefixes": ["/tasks"],
+    },
+    "agenticorcha.reviews": {
+        "product_scope": "agenticorcha",
+        "group": "AgenticOrcha",
+        "label": "待我审核",
+        "icon": "audit",
+        "path": "/tasks/reviews",
+        "base_url": "https://orcha.fipai.cn",
+        "order": 21,
+        "default_enabled": True,
+        "match_prefixes": ["/tasks/reviews"],
+    },
 }
 
 STATE_ON = "on"
