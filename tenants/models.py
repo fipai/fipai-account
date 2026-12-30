@@ -139,6 +139,43 @@ class TenantOnboarding(models.Model):
         return f"{self.tenant.name} · {self.get_path_display() or '未接入'}"
 
 
+class TenantWorkspace(models.Model):
+    """租户工作台的装配配置（FDE 的人工决定）。
+
+    只存**人工决定**：哪个模块被显式打开/关掉、顺序、分组、备注。
+    自动装配（按订阅算出来的建议）不落库 —— 落库就会和模块目录漂移，
+    目录改一次，库里那份「建议」就成了过期真相。
+
+    语义见 ``tenants.workspace_modules``：available 与 enabled 由后端实时算，
+    这里存的东西只是「人在自动建议之上做了什么」。
+    """
+
+    tenant = models.OneToOneField(
+        Tenant, on_delete=models.CASCADE, related_name='workspace', verbose_name='租户',
+    )
+    modules = models.JSONField('人工装配决定', default=dict, blank=True)
+    # 每次写 +1：前端带版本号提交，版本对不上说明别人刚改过（乐观锁），
+    # 同时当 cache bust 用 —— 菜单变了，iframe 不该还拿旧配置。
+    layout_version = models.IntegerField('装配版本', default=0)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name='workspace_updates',
+        null=True,
+        blank=True,
+        verbose_name='最后修改人',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "tenants_tenantworkspace"
+        verbose_name = "租户工作台装配"
+
+    def __str__(self):
+        return f"{self.tenant.name} · v{self.layout_version}"
+
+
 class Domain(models.Model):
     """域名绑定"""
     tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name='domains')

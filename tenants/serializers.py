@@ -4,6 +4,24 @@ Tenant Serializers
 from django.utils import timezone
 from rest_framework import serializers
 from .models import Tenant, TenantOnboarding
+from .workspace_modules import validate_modules
+
+
+class TenantWorkspaceSerializer(serializers.Serializer):
+    """工作台装配配置的写入校验。
+
+    只校验形状与「模块是否存在于目录」—— 装配语义（available/enabled 怎么算）
+    在 ``tenants.workspace_modules``，不在这里重复实现一遍。
+    """
+
+    modules = serializers.JSONField(required=False)
+    layout_version = serializers.IntegerField(required=False)
+
+    def validate_modules(self, value):
+        normalized, error = validate_modules(value)
+        if error:
+            raise serializers.ValidationError(error)
+        return normalized
 
 
 class TenantOnboardingSerializer(serializers.ModelSerializer):

@@ -10,10 +10,16 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from .eligibility import eligible_tenant_filters
-from .models import Tenant, TenantOnboarding
+from .models import Tenant, TenantOnboarding, TenantWorkspace
 from .quota import SeatQuotaExceeded, assert_seat_available, lock_tenant_for_seats
 from .permissions import TenantObjectPermission
-from .serializers import TenantSerializer, TenantCreateSerializer, TenantOnboardingSerializer
+from .serializers import (
+    TenantSerializer,
+    TenantCreateSerializer,
+    TenantOnboardingSerializer,
+    TenantWorkspaceSerializer,
+)
+from .workspace_modules import build_items, group_items
 from accounts.models import user_display_name, user_phone
 from audit.utils import record as record_audit
 from fipai.products import (
@@ -51,8 +57,9 @@ class TenantViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         # 平台管理员仅在管理操作中可定位任意租户；读取仍按活跃成员隔离。
+        # workspace 也在列：FDE 不是任何租户的成员，不放行的话连租户都取不到（404）。
         if (
-            self.action in {'update', 'partial_update', 'destroy'}
+            self.action in {'update', 'partial_update', 'destroy', 'workspace'}
             and (self.request.user.is_staff or self.request.user.is_superuser)
         ):
             return self._with_seat_context(Tenant.objects.all().select_related('owner'))
@@ -197,6 +204,128 @@ class TenantViewSet(viewsets.ModelViewSet):
             defaults=serializer.validated_data,
         )
         return Response(TenantOnboardingSerializer(record).data)
+
+    # ---------------------------------------------------------------- 工作台装配
+
+    @staticmethod
+    def _subscribed_products(tenant):
+        from subscriptions.models import Subscription
+
+        return list(
+            Subscription.objects.filter(
+                tenant_id=tenant.id,
+                status='active',
+                end_date__gt=timezone.now(),
+            ).values_list('plan__product', flat=True)
+        )
+
+    def _workspace_payload(self, tenant, request):
+        """菜单树 + 全量目录。装配语义全在 ``tenants.workspace_modules``。"""
+        record = TenantWorkspace.objects.filter(tenant=tenant).first()
+        stored = record.modules if record else {}
+
+        # 平台侧（FDE）按公司订阅看全量目录；租户成员按自己的授权看。
+        permissions = None
+        if not (request.user.is_staff or request.user.is_superuser):
+            membership = TeamMember.objects.filter(
+                tenant=tenant, user=request.user, status='active',
+            ).first()
+            permissions = membership.product_permissions if membership else None
+
+        items = build_items(self._subscribed_products(tenant), permissions, stored)
+        enabled_items = [item for item in items if item['enabled']]
+
+        return {
+            'tenant_id': tenant.id,
+            'tenant_uuid': str(tenant.tenant_uuid),
+            'layout_version': record.layout_version if record else 0,
+            'can_edit': self._can_edit_workspace(request, tenant),
+            'groups': group_items(enabled_items),
+            'catalog': items,
+        }
+
+    @staticmethod
+    def _can_edit_workspace(request, tenant):
+        if request.user.is_staff or request.user.is_superuser:
+            return True
+        return TeamMember.objects.filter(
+            tenant=tenant,
+            user=request.user,
+            status='active',
+            role__in=['owner', 'admin'],
+        ).exists()
+
+    @action(detail=True, methods=['get', 'post'], url_path='workspace')
+    def workspace(self, request, pk=None):
+        """租户工作台的菜单装配。
+
+        GET  成员看菜单（只下发 enabled 的），FDE 看全量 catalog。
+        POST 写入人工决定 —— owner/admin 或平台侧；带 ``layout_version`` 做乐观锁。
+        """
+        tenant = self.get_object()
+
+        if request.method == 'GET':
+            return Response(self._workspace_payload(tenant, request))
+
+        serializer = TenantWorkspaceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        validated = serializer.validated_data
+
+        record = TenantWorkspace.objects.filter(tenant=tenant).first()
+        current_version = record.layout_version if record else 0
+        submitted_version = validated.get('layout_version')
+        if submitted_version is not None and submitted_version != current_version:
+            return Response(
+                {
+                    'error': '装配配置已被他人修改，请刷新后重试',
+                    'layout_version': current_version,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        modules = validated.get('modules') or {}
+        with transaction.atomic():
+            record, _ = TenantWorkspace.objects.update_or_create(
+                tenant=tenant,
+                defaults={
+                    'modules': modules,
+                    'layout_version': current_version + 1,
+                    'updated_by': request.user,
+                },
+            )
+
+        record_audit(
+            'workspace_layout_update',
+            request,
+            tenant=tenant,
+            resource_type='TenantWorkspace',
+            resource_id=record.pk,
+            details={
+                'layout_version': record.layout_version,
+                'modules': modules,
+            },
+        )
+        return Response(self._workspace_payload(tenant, request))
+
+    @action(detail=False, methods=['get'], url_path='workspace-tenants')
+    def workspace_tenants(self, request):
+        """FDE 装配页的租户清单 —— 只有平台侧能看。"""
+        if not (request.user.is_staff or request.user.is_superuser):
+            return Response({'error': '仅平台侧可访问'}, status=status.HTTP_403_FORBIDDEN)
+
+        tenants = Tenant.objects.all().order_by('id')
+        return Response([
+            {
+                'id': tenant.id,
+                'tenant_uuid': str(tenant.tenant_uuid),
+                'name': tenant.name,
+                'slug': tenant.slug,
+                'status': tenant.status,
+                'is_active': tenant.is_active,
+                'subscribed_products': sorted(set(self._subscribed_products(tenant))),
+            }
+            for tenant in tenants
+        ])
 
     @action(detail=True, methods=['post'])
     def invite(self, request, pk=None):
