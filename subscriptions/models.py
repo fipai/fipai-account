@@ -14,6 +14,7 @@ class SubscriptionPlan(models.Model):
         ('agenticorcha', 'AgenticOrcha 奥察智能体平台'),
         ('decisionops', 'DecisionOps 智策运营大脑'),
         ('businessbuilder', 'BusinessBuilder 必捷业务集成平台'),
+        ('arksense', 'ArkSense 方舟智感'),
     ]
 
     TIER_CHOICES = [

@@ -33,6 +33,7 @@ PRODUCT_KEYS = (
     'agenticorcha',
     'decisionops',
     'businessbuilder',
+    'arksense',
 )
 
 
